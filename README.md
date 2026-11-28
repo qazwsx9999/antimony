@@ -185,8 +185,9 @@ The suite compiles and runs test programs with both backends and checks their ou
 ## Project layout
 
 ```
-src/          compiler sources (lexer, parser, checker, x64 and LLVM backends, PE writer)
-std/          standard library modules
+src/          C11 bootstrap compiler sources (lexer, parser, checker, x64 & LLVM backends, PE writer, fmt, lsp, doc)
+compiler/     self-hosted Antimony toolchain (Stage 1: lexer & canonical formatter `sbfmt` in Antimony)
+std/          standard library modules (25 cross-platform modules + std/pal/ OS shims)
 docs/         tutorial and language specification
 examples/     sample programs
 tests/        test runner and test programs

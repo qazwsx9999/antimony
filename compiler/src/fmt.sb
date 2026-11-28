@@ -1,0 +1,581 @@
+// =============================================================================
+// Antimony Self-Hosted Compiler (Stage 1): compiler/src/fmt.sb
+// Lossless, comment-preserving canonical source formatter written in Antimony,
+// matching the C11 compiler's `sbc fmt` (`src/fmt.c`) byte-for-byte.
+// =============================================================================
+
+import "std/core.sb"
+import "std/str.sb"
+import "std/vec.sb"
+import "token.sb"
+import "lexer.sb"
+
+pub enum FmtTokKind {
+    Ident
+    Keyword
+    Literal
+    Comment
+    LBrace
+    RBrace
+    LParen
+    RParen
+    LBracket
+    RBracket
+    Comma
+    Semi
+    Colon
+    Dot
+    DotDot
+    Question
+    Unary
+    AmbigUnary
+    BinOp
+    Assign
+    Newline
+    Eof
+}
+
+pub struct FmtTok {
+    kind: FmtTokKind
+    start: i64
+    length: i64
+    resolved_unary: bool
+}
+
+priv fn fmt_is_alpha(c: u8): bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+priv fn fmt_is_digit(c: u8): bool {
+    return c >= '0' && c <= '9'
+}
+
+priv fn tok_text(src: str, t: FmtTok): str {
+    if t.length <= 0 {
+        return ""
+    }
+    return src[t.start..t.start + t.length]
+}
+
+priv fn fmt_scan(src: str, out: *Vec[FmtTok]) {
+    var n = len(src)
+    var i: i64 = 0
+    if n >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF {
+        i = 3
+    }
+
+    loop i < n {
+        var c = src[i]
+        if c == ' ' || c == '\t' || c == '\r' {
+            i += 1
+            continue
+        }
+        if c == '\n' {
+            out.push(FmtTok { kind: FmtTokKind.Newline, start: i, length: 1, resolved_unary: false })
+            i += 1
+            continue
+        }
+        if c == '/' && i + 1 < n && src[i + 1] == '/' {
+            var start = i
+            loop i < n && src[i] != '\n' && src[i] != '\r' {
+                i += 1
+            }
+            var clen = i - start
+            loop clen > 2 && (src[start + clen - 1] == ' ' || src[start + clen - 1] == '\t') {
+                clen -= 1
+            }
+            out.push(FmtTok { kind: FmtTokKind.Comment, start: start, length: clen, resolved_unary: false })
+            continue
+        }
+        if fmt_is_alpha(c) {
+            var start = i
+            loop i < n && (fmt_is_alpha(src[i]) || fmt_is_digit(src[i])) {
+                i += 1
+            }
+            var k = FmtTokKind.Ident
+            if is_keyword_word(src[start..i]) {
+                k = FmtTokKind.Keyword
+            }
+            out.push(FmtTok { kind: k, start: start, length: i - start, resolved_unary: false })
+            continue
+        }
+        if fmt_is_digit(c) {
+            var start = i
+            if c == '0' && i + 1 < n && (src[i + 1] == 'x' || src[i + 1] == 'X' || src[i + 1] == 'b' || src[i + 1] == 'B' || src[i + 1] == 'o' || src[i + 1] == 'O') {
+                i += 2
+                loop i < n && (fmt_is_digit(src[i]) || fmt_is_alpha(src[i])) {
+                    i += 1
+                }
+            } else {
+                loop i < n && (fmt_is_digit(src[i]) || src[i] == '_') {
+                    i += 1
+                }
+                if i + 1 < n && src[i] == '.' && src[i + 1] != '.' && fmt_is_digit(src[i + 1]) {
+                    i += 1
+                    loop i < n && (fmt_is_digit(src[i]) || src[i] == '_') {
+                        i += 1
+                    }
+                }
+                if i < n && (src[i] == 'e' || src[i] == 'E') {
+                    i += 1
+                    if i < n && (src[i] == '+' || src[i] == '-') {
+                        i += 1
+                    }
+                    loop i < n && (fmt_is_digit(src[i]) || src[i] == '_') {
+                        i += 1
+                    }
+                }
+            }
+            out.push(FmtTok { kind: FmtTokKind.Literal, start: start, length: i - start, resolved_unary: false })
+            continue
+        }
+        if c == '"' {
+            var start = i
+            i += 1
+            loop i < n && src[i] != '"' {
+                if src[i] == '\\' && i + 1 < n {
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            if i < n && src[i] == '"' {
+                i += 1
+            }
+            out.push(FmtTok { kind: FmtTokKind.Literal, start: start, length: i - start, resolved_unary: false })
+            continue
+        }
+        if c == '`' {
+            var start = i
+            i += 1
+            loop i < n && src[i] != '`' {
+                i += 1
+            }
+            if i < n && src[i] == '`' {
+                i += 1
+            }
+            out.push(FmtTok { kind: FmtTokKind.Literal, start: start, length: i - start, resolved_unary: false })
+            continue
+        }
+        if c == '\'' {
+            var start = i
+            i += 1
+            loop i < n && src[i] != '\'' {
+                if src[i] == '\\' && i + 1 < n {
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            if i < n && src[i] == '\'' {
+                i += 1
+            }
+            out.push(FmtTok { kind: FmtTokKind.Literal, start: start, length: i - start, resolved_unary: false })
+            continue
+        }
+
+        // 3-char operators
+        if i + 2 < n {
+            var c1 = src[i + 1]
+            var c2 = src[i + 2]
+            if (c == '<' && c1 == '<' && c2 == '=') || (c == '>' && c1 == '>' && c2 == '=') || (c == '+' && c1 == '%' && c2 == '=') || (c == '-' && c1 == '%' && c2 == '=') || (c == '*' && c1 == '%' && c2 == '=') {
+                out.push(FmtTok { kind: FmtTokKind.Assign, start: i, length: 3, resolved_unary: false })
+                i += 3
+                continue
+            }
+        }
+
+        // 2-char operators
+        if i + 1 < n {
+            var c1 = src[i + 1]
+            if c == '.' && c1 == '.' {
+                out.push(FmtTok { kind: FmtTokKind.DotDot, start: i, length: 2, resolved_unary: false })
+                i += 2
+                continue
+            }
+            if (c == '+' && c1 == '=') || (c == '-' && c1 == '=') || (c == '*' && c1 == '=') || (c == '/' && c1 == '=') || (c == '%' && c1 == '=') || (c == '&' && c1 == '=') || (c == '|' && c1 == '=') || (c == '^' && c1 == '=') {
+                out.push(FmtTok { kind: FmtTokKind.Assign, start: i, length: 2, resolved_unary: false })
+                i += 2
+                continue
+            }
+            if (c == '=' && c1 == '=') || (c == '!' && c1 == '=') || (c == '<' && c1 == '=') || (c == '>' && c1 == '=') || (c == '&' && c1 == '&') || (c == '|' && c1 == '|') || (c == '<' && c1 == '<') || (c == '>' && c1 == '>') || (c == '+' && c1 == '%') || (c == '-' && c1 == '%') || (c == '*' && c1 == '%') {
+                out.push(FmtTok { kind: FmtTokKind.BinOp, start: i, length: 2, resolved_unary: false })
+                i += 2
+                continue
+            }
+        }
+
+        // 1-char tokens
+        var k = FmtTokKind.BinOp
+        if c == '{' {
+            k = FmtTokKind.LBrace
+        } else if c == '}' {
+            k = FmtTokKind.RBrace
+        } else if c == '(' {
+            k = FmtTokKind.LParen
+        } else if c == ')' {
+            k = FmtTokKind.RParen
+        } else if c == '[' {
+            k = FmtTokKind.LBracket
+        } else if c == ']' {
+            k = FmtTokKind.RBracket
+        } else if c == ',' {
+            k = FmtTokKind.Comma
+        } else if c == ';' {
+            k = FmtTokKind.Semi
+        } else if c == ':' {
+            k = FmtTokKind.Colon
+        } else if c == '.' {
+            k = FmtTokKind.Dot
+        } else if c == '?' {
+            k = FmtTokKind.Question
+        } else if c == '!' || c == '~' {
+            k = FmtTokKind.Unary
+        } else if c == '-' || c == '*' || c == '&' {
+            k = FmtTokKind.AmbigUnary
+        } else if c == '=' {
+            k = FmtTokKind.Assign
+        }
+        out.push(FmtTok { kind: k, start: i, length: 1, resolved_unary: false })
+        i += 1
+    }
+
+    out.push(FmtTok { kind: FmtTokKind.Eof, start: n, length: 0, resolved_unary: false })
+}
+
+priv fn is_value_ending(src: str, t: FmtTok): bool {
+    match t.kind {
+        FmtTokKind.Ident, FmtTokKind.Literal, FmtTokKind.RParen, FmtTokKind.RBracket, FmtTokKind.Question {
+            return true
+        }
+        FmtTokKind.Keyword {
+            var w = tok_text(src, t)
+            return w == "true" || w == "false" || w == "null"
+        }
+        else { return false }
+    }
+}
+
+priv fn is_method_fn_receiver(toks: *const Vec[FmtTok], fn_idx: i64): bool {
+    var i = fn_idx + 1
+    if i >= toks.len || toks.get(i).kind != FmtTokKind.LParen {
+        return false
+    }
+    var depth: i64 = 0
+    loop i < toks.len {
+        var k = toks.get(i).kind
+        if k == FmtTokKind.LParen {
+            depth += 1
+        } else if k == FmtTokKind.RParen {
+            depth -= 1
+            if depth == 0 {
+                i += 1
+                break
+            }
+        }
+        i += 1
+    }
+    loop i < toks.len && toks.get(i).kind == FmtTokKind.Newline {
+        i += 1
+    }
+    return i < toks.len && toks.get(i).kind == FmtTokKind.Ident
+}
+
+priv fn classify_unary(src: str, toks: *Vec[FmtTok]) {
+    var has_prev = false
+    var prev_idx: i64 = -1
+    loop i in 0..toks.len {
+        var t = toks.get(i)
+        if t.kind == FmtTokKind.Comment {
+            continue
+        }
+        if t.kind == FmtTokKind.Newline {
+            if has_prev {
+                var p = toks.get(prev_idx)
+                var w = tok_text(src, p)
+                if is_value_ending(src, p) || p.kind == FmtTokKind.RBrace || (p.kind == FmtTokKind.Keyword && (w == "return" || w == "break" || w == "continue")) {
+                    has_prev = false
+                }
+            }
+            continue
+        }
+        if t.kind == FmtTokKind.AmbigUnary {
+            var resolved = false
+            var handled = false
+            if has_prev && src[t.start] == '*' && toks.get(prev_idx).kind == FmtTokKind.RBracket {
+                var j = i - 1
+                var bdepth: i64 = 0
+                loop j >= 0 {
+                    var jk = toks.get(j).kind
+                    if jk == FmtTokKind.RBracket {
+                        bdepth += 1
+                    } else if jk == FmtTokKind.LBracket {
+                        bdepth -= 1
+                        if bdepth == 0 {
+                            j -= 1
+                            break
+                        }
+                    }
+                    j -= 1
+                }
+                loop j >= 0 && toks.get(j).kind == FmtTokKind.Newline {
+                    j -= 1
+                }
+                if j >= 0 {
+                    var bk = toks.get(j).kind
+                    if bk == FmtTokKind.Colon || bk == FmtTokKind.Assign || bk == FmtTokKind.Comma || bk == FmtTokKind.LParen || bk == FmtTokKind.LBracket {
+                        resolved = true
+                        handled = true
+                    }
+                }
+            }
+            if !handled {
+                resolved = !has_prev || !is_value_ending(src, toks.get(prev_idx))
+            }
+            t.resolved_unary = resolved
+            toks.set(i, t)
+        }
+        has_prev = true
+        prev_idx = i
+    }
+}
+
+priv fn needs_space_between(src: str, toks: *const Vec[FmtTok], prev_idx: i64, cur_idx: i64): bool {
+    var a = toks.get(prev_idx)
+    var b = toks.get(cur_idx)
+
+    if b.kind == FmtTokKind.Comment {
+        return true
+    }
+    if a.kind == FmtTokKind.Dot {
+        return false
+    }
+    if b.kind == FmtTokKind.Dot {
+        if is_value_ending(src, a) || a.kind == FmtTokKind.RBrace {
+            return false
+        }
+        if a.kind == FmtTokKind.LParen || a.kind == FmtTokKind.LBracket || a.kind == FmtTokKind.Unary || (a.kind == FmtTokKind.AmbigUnary && a.resolved_unary) {
+            return false
+        }
+        return true
+    }
+    if a.kind == FmtTokKind.DotDot || b.kind == FmtTokKind.DotDot {
+        return false
+    }
+    if b.kind == FmtTokKind.Question || b.kind == FmtTokKind.Comma || b.kind == FmtTokKind.Semi || b.kind == FmtTokKind.Colon {
+        return false
+    }
+    if a.kind == FmtTokKind.Comma || a.kind == FmtTokKind.Semi || a.kind == FmtTokKind.Colon {
+        if b.kind == FmtTokKind.RParen || b.kind == FmtTokKind.RBracket || b.kind == FmtTokKind.RBrace {
+            return false
+        }
+        return true
+    }
+    if a.kind == FmtTokKind.LParen || a.kind == FmtTokKind.LBracket {
+        return false
+    }
+    if b.kind == FmtTokKind.RParen || b.kind == FmtTokKind.RBracket {
+        return false
+    }
+    if a.kind == FmtTokKind.Unary || (a.kind == FmtTokKind.AmbigUnary && a.resolved_unary) {
+        return false
+    }
+
+    if b.kind == FmtTokKind.LBrace {
+        if a.kind == FmtTokKind.LParen || a.kind == FmtTokKind.LBracket || a.kind == FmtTokKind.LBrace {
+            return false
+        }
+        return true
+    }
+    if a.kind == FmtTokKind.LBrace {
+        return b.kind != FmtTokKind.RBrace
+    }
+    if b.kind == FmtTokKind.RBrace {
+        return a.kind != FmtTokKind.LBrace
+    }
+    if a.kind == FmtTokKind.RBrace {
+        return true
+    }
+
+    if b.kind == FmtTokKind.LParen {
+        if a.kind == FmtTokKind.Ident || a.kind == FmtTokKind.RParen || a.kind == FmtTokKind.RBracket {
+            return false
+        }
+        if a.kind == FmtTokKind.Keyword {
+            if tok_text(src, a) == "fn" {
+                return is_method_fn_receiver(toks, prev_idx)
+            }
+            return true
+        }
+        if a.kind == FmtTokKind.BinOp || a.kind == FmtTokKind.Assign || (a.kind == FmtTokKind.AmbigUnary && !a.resolved_unary) {
+            return true
+        }
+        return false
+    }
+
+    if b.kind == FmtTokKind.LBracket {
+        if a.kind == FmtTokKind.Ident || a.kind == FmtTokKind.RParen || a.kind == FmtTokKind.RBracket {
+            return false
+        }
+        if a.kind == FmtTokKind.Keyword {
+            return true
+        }
+        if a.kind == FmtTokKind.BinOp || a.kind == FmtTokKind.Assign || (a.kind == FmtTokKind.AmbigUnary && !a.resolved_unary) {
+            return true
+        }
+        return false
+    }
+
+    if a.kind == FmtTokKind.RBracket {
+        if b.kind == FmtTokKind.Ident {
+            return false
+        }
+        if b.kind == FmtTokKind.Keyword && tok_text(src, b) == "const" {
+            return false
+        }
+        if b.kind == FmtTokKind.AmbigUnary && b.resolved_unary && src[b.start] == '*' {
+            return false
+        }
+        return true
+    }
+
+    if a.kind == FmtTokKind.BinOp || a.kind == FmtTokKind.Assign || (a.kind == FmtTokKind.AmbigUnary && !a.resolved_unary) || b.kind == FmtTokKind.BinOp || b.kind == FmtTokKind.Assign || (b.kind == FmtTokKind.AmbigUnary && !b.resolved_unary) {
+        return true
+    }
+
+    return true
+}
+
+priv fn is_continuation_end(t: FmtTok): bool {
+    return t.kind == FmtTokKind.BinOp || t.kind == FmtTokKind.Assign || (t.kind == FmtTokKind.AmbigUnary && !t.resolved_unary)
+}
+
+priv fn emit_indent(out: *StringBuilder, level: i64) {
+    loop _ in 0..(level * 4) {
+        out.append_byte(' ')
+    }
+}
+
+// Formats Antimony source `src` into `out`, validating lexically first.
+pub fn format_source(src: str, out: *StringBuilder): Result[bool, LexError] {
+    var lex_toks: Vec[Token]
+    lex_toks.init(64)
+    defer lex_toks.free()
+    lex_source(src, &lex_toks)?
+
+    var toks: Vec[FmtTok]
+    toks.init(64)
+    defer toks.free()
+    fmt_scan(src, &toks)
+    classify_unary(src, &toks)
+
+    var brace_depth: i64 = 0
+    var paren_depth: i64 = 0
+    var prev_was_cont = false
+    var blank_run: i64 = 0
+    var emitted_any = false
+
+    var i: i64 = 0
+    loop i < toks.len && toks.get(i).kind != FmtTokKind.Eof {
+        var line_start = i
+        loop i < toks.len && toks.get(i).kind != FmtTokKind.Newline && toks.get(i).kind != FmtTokKind.Eof {
+            i += 1
+        }
+        var line_end = i
+        if i < toks.len && toks.get(i).kind == FmtTokKind.Newline {
+            i += 1
+        }
+
+        if line_start == line_end {
+            if emitted_any {
+                blank_run += 1
+            }
+            continue
+        }
+
+        var starts_with_rbrace = toks.get(line_start).kind == FmtTokKind.RBrace
+        if blank_run > 0 && emitted_any && !starts_with_rbrace {
+            if out.len < 2 || out.buf[out.len - 2] != '{' {
+                out.append_byte('\n')
+            }
+        }
+        blank_run = 0
+
+        var lead_rbrace: i64 = 0
+        var lead_rparen: i64 = 0
+        loop k in line_start..line_end {
+            var tk = toks.get(k).kind
+            if tk == FmtTokKind.RBrace {
+                lead_rbrace += 1
+            } else if tk == FmtTokKind.RParen || tk == FmtTokKind.RBracket {
+                lead_rparen += 1
+            } else {
+                break
+            }
+        }
+
+        var line_brace = brace_depth - lead_rbrace
+        if line_brace < 0 {
+            line_brace = 0
+        }
+        var line_paren = paren_depth - lead_rparen
+        if line_paren < 0 {
+            line_paren = 0
+        }
+
+        var indent = line_brace
+        if line_paren > 0 {
+            indent += 1
+        }
+        if prev_was_cont && line_paren == 0 && lead_rbrace == 0 {
+            indent += 1
+        }
+
+        emit_indent(out, indent)
+
+        var has_last_code = false
+        var last_code = FmtTok { kind: FmtTokKind.Eof, start: 0, length: 0, resolved_unary: false }
+        loop k in line_start..line_end {
+            if k > line_start && needs_space_between(src, &toks, k - 1, k) {
+                out.append_byte(' ')
+            }
+            var t = toks.get(k)
+            if t.kind == FmtTokKind.Literal && t.length > 0 && src[t.start] == '`' {
+                loop c in 0..t.length {
+                    var ch = src[t.start + c]
+                    if ch == '\r' && c + 1 < t.length && src[t.start + c + 1] == '\n' {
+                        continue
+                    }
+                    out.append_byte(ch)
+                }
+            } else {
+                out.append(tok_text(src, t))
+            }
+
+            if t.kind == FmtTokKind.LBrace {
+                brace_depth += 1
+            } else if t.kind == FmtTokKind.RBrace {
+                if brace_depth > 0 {
+                    brace_depth -= 1
+                }
+            } else if t.kind == FmtTokKind.LParen || t.kind == FmtTokKind.LBracket {
+                paren_depth += 1
+            } else if t.kind == FmtTokKind.RParen || t.kind == FmtTokKind.RBracket {
+                if paren_depth > 0 {
+                    paren_depth -= 1
+                }
+            }
+
+            if t.kind != FmtTokKind.Comment {
+                has_last_code = true
+                last_code = t
+            }
+        }
+
+        out.append_byte('\n')
+        emitted_any = true
+        prev_was_cont = has_last_code && is_continuation_end(last_code)
+    }
+
+    return .Ok(true)
+}

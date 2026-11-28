@@ -42,6 +42,10 @@ jobs:
           .\sbc.exe run examples\demo.sb
           .\sbc.exe run examples\sbwc.sb
           .\sbc.exe run examples\sbhttpd.sb
+          Push-Location compiler
+          ..\sbc.exe test
+          ..\sbc.exe run
+          Pop-Location
 
   build-and-test-linux:
     runs-on: ubuntu-latest
@@ -71,6 +75,15 @@ jobs:
         run: |
           ./sbc run examples/sbwc.sb
           ./sbc run examples/sbhttpd.sb
+
+      - name: Verify self-hosted Antimony lexer & formatter (compiler/) on Linux x64
+        run: |
+          (cd compiler && "$GITHUB_WORKSPACE/sbc" fmt --check && "$GITHUB_WORKSPACE/sbc" test && "$GITHUB_WORKSPACE/sbc" test --release && "$GITHUB_WORKSPACE/sbc" build -o /tmp/sbfmt_linux)
+          /tmp/sbfmt_linux --selftest
+          /tmp/sbfmt_linux --check compiler/src/*.sb
+          diff -u <(./sbc fmt std/json.sb) <(/tmp/sbfmt_linux std/json.sb)
+          diff -u <(./sbc fmt compiler/src/fmt.sb) <(/tmp/sbfmt_linux compiler/src/fmt.sb)
+          rm -f /tmp/sbfmt_linux
 
       - name: Run built-in Language Server (sbc lsp) integration tests on Linux x64
         run: |
@@ -122,6 +135,15 @@ jobs:
         run: |
           ./sbc run examples/sbwc.sb
           ./sbc run examples/sbhttpd.sb
+
+      - name: Verify self-hosted Antimony lexer & formatter (compiler/) on macOS arm64
+        run: |
+          (cd compiler && "$GITHUB_WORKSPACE/sbc" fmt --check && "$GITHUB_WORKSPACE/sbc" test && "$GITHUB_WORKSPACE/sbc" test --release && "$GITHUB_WORKSPACE/sbc" build -o /tmp/sbfmt_macos)
+          /tmp/sbfmt_macos --selftest
+          /tmp/sbfmt_macos --check compiler/src/*.sb
+          diff -u <(./sbc fmt std/json.sb) <(/tmp/sbfmt_macos std/json.sb)
+          diff -u <(./sbc fmt compiler/src/fmt.sb) <(/tmp/sbfmt_macos compiler/src/fmt.sb)
+          rm -f /tmp/sbfmt_macos
 
       - name: Run built-in Language Server (sbc lsp) integration tests on macOS arm64
         run: |

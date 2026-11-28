@@ -1,0 +1,143 @@
+// =============================================================================
+// Antimony Self-Hosted Compiler (Stage 1): compiler/src/main.sb
+// Self-hosted `sbfmt` CLI tool written 100% in Antimony.
+//
+// Usage:
+//   sbfmt [-w | --write] [--check] <file.sb>...
+//   sbfmt --selftest
+// =============================================================================
+
+import "std/core.sb"
+import "std/str.sb"
+import "std/io.sb"
+import "std/os.sb"
+import "token.sb"
+import "lexer.sb"
+import "fmt.sb"
+
+priv fn text_eq_lf(raw: str, formatted: str): bool {
+    var nr = len(raw)
+    var nf = len(formatted)
+    var i: i64 = 0
+    if nr >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF {
+        i = 3
+    }
+    var j: i64 = 0
+    loop i < nr || j < nf {
+        if i + 1 < nr && raw[i] == '\r' && raw[i + 1] == '\n' {
+            i += 1
+        }
+        if i >= nr || j >= nf {
+            return false
+        }
+        if raw[i] != formatted[j] {
+            return false
+        }
+        i += 1
+        j += 1
+    }
+    return true
+}
+
+priv fn run_selftest(): i32 {
+    var messy = "fn main(){\nvar x=1+2\nprint(x)\n}\n"
+    var expected = "fn main() {\n    var x = 1 + 2\n    print(x)\n}\n"
+    var out: StringBuilder
+    out.init(64)
+    defer out.free()
+
+    match format_source(messy, &out) {
+        .Ok(_) {
+            if out.as_str() != expected {
+                eprint("sbfmt selftest mismatch")
+                return 1
+            }
+        }
+        .Err(err) {
+            eprint(err.message)
+            return 1
+        }
+    }
+    print("sbfmt selftest ok")
+    return 0
+}
+
+fn main() {
+    var argc = arg_count()
+    var write_in_place = false
+    var check_only = false
+    var file_count: i32 = 0
+
+    loop idx in 1..argc {
+        var a = arg_at(i32(idx))
+        if a == "--selftest" {
+            exit(run_selftest())
+        } else if a == "-w" || a == "--write" {
+            write_in_place = true
+        } else if a == "--check" {
+            check_only = true
+        } else if a == "-h" || a == "--help" {
+            print("Usage: sbfmt [-w | --write] [--check] [--selftest] <file.sb>...")
+            exit(0)
+        } else {
+            file_count += 1
+        }
+    }
+
+    if file_count == 0 {
+        exit(run_selftest())
+    }
+
+    var unformatted: i32 = 0
+    loop idx in 1..argc {
+        var path = arg_at(i32(idx))
+        if len(path) == 0 || path[0] == '-' {
+            continue
+        }
+        var raw: StringBuilder
+        raw.init(1024)
+        defer raw.free()
+        match read_file_all(path, &raw) {
+            .Ok(_) {}
+            .Err(e) {
+                eprint(e.message())
+                exit(1)
+            }
+        }
+
+        var formatted: StringBuilder
+        formatted.init(raw.len + 64)
+        defer formatted.free()
+        match format_source(raw.as_str(), &formatted) {
+            .Ok(_) {}
+            .Err(err) {
+                print("{}:{}:{}: error: {}", path, err.line, err.col, err.message)
+                exit(1)
+            }
+        }
+
+        var same = text_eq_lf(raw.as_str(), formatted.as_str())
+        if check_only {
+            if !same {
+                eprint(path)
+                unformatted += 1
+            }
+        } else if write_in_place {
+            if !same {
+                match write_file_all(path, formatted.as_str()) {
+                    .Ok(_) {}
+                    .Err(e) {
+                        eprint(e.message())
+                        exit(1)
+                    }
+                }
+            }
+        } else {
+            print_raw(formatted.as_str())
+        }
+    }
+
+    if check_only && unformatted > 0 {
+        exit(1)
+    }
+}

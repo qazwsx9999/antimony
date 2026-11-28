@@ -1,0 +1,152 @@
+// =============================================================================
+// Antimony Self-Hosted Compiler (Stage 1): compiler/src/token.sb
+// Canonical token definitions for both the Antimony compiler lexer and
+// lossless canonical formatter.
+// =============================================================================
+
+import "std/str.sb"
+
+pub enum TokKind {
+    Eof
+    Term
+    Semi
+    Ident
+    Int
+    Float
+    Str
+    // Keywords
+    KwVar
+    KwConst
+    KwFn
+    KwStruct
+    KwEnum
+    KwType
+    KwMatch
+    KwDefer
+    KwImport
+    KwExtern
+    KwPub
+    KwPriv
+    KwReturn
+    KwIf
+    KwElse
+    KwLoop
+    KwIn
+    KwBy
+    KwBreak
+    KwContinue
+    KwTrue
+    KwFalse
+    KwNull
+    // Punctuation
+    LParen
+    RParen
+    LBrace
+    RBrace
+    LBracket
+    RBracket
+    Comma
+    Colon
+    Dot
+    DotDot
+    Question
+    // Operators
+    Plus
+    Minus
+    Star
+    Slash
+    Percent
+    PlusW
+    MinusW
+    StarW
+    Amp
+    Pipe
+    Caret
+    Tilde
+    Bang
+    Shl
+    Shr
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    AndAnd
+    OrOr
+    // Assignments
+    Assign
+    PlusAssign
+    MinusAssign
+    StarAssign
+    SlashAssign
+    PercentAssign
+    AmpAssign
+    PipeAssign
+    CaretAssign
+    ShlAssign
+    ShrAssign
+    PlusWAssign
+    MinusWAssign
+    StarWAssign
+}
+
+pub struct Token {
+    kind: TokKind
+    start: i64
+    length: i64
+    line: i32
+    col: i32
+}
+
+pub fn (t: Token) lexeme(src: str): str {
+    if t.length <= 0 || t.start < 0 || t.start + t.length > len(src) {
+        return ""
+    }
+    return src[t.start..t.start + t.length]
+}
+
+pub fn lookup_keyword(word: str): TokKind {
+    match word {
+        "var" { return TokKind.KwVar }
+        "const" { return TokKind.KwConst }
+        "fn" { return TokKind.KwFn }
+        "struct" { return TokKind.KwStruct }
+        "enum" { return TokKind.KwEnum }
+        "type" { return TokKind.KwType }
+        "match" { return TokKind.KwMatch }
+        "defer" { return TokKind.KwDefer }
+        "import" { return TokKind.KwImport }
+        "extern" { return TokKind.KwExtern }
+        "pub" { return TokKind.KwPub }
+        "priv" { return TokKind.KwPriv }
+        "return" { return TokKind.KwReturn }
+        "if" { return TokKind.KwIf }
+        "else" { return TokKind.KwElse }
+        "loop" { return TokKind.KwLoop }
+        "in" { return TokKind.KwIn }
+        "by" { return TokKind.KwBy }
+        "break" { return TokKind.KwBreak }
+        "continue" { return TokKind.KwContinue }
+        "true" { return TokKind.KwTrue }
+        "false" { return TokKind.KwFalse }
+        "null" { return TokKind.KwNull }
+        else { return TokKind.Ident }
+    }
+}
+
+pub fn is_keyword_word(word: str): bool {
+    return lookup_keyword(word) != TokKind.Ident
+}
+
+pub fn triggers_term(k: TokKind): bool {
+    match k {
+        TokKind.Ident, TokKind.Int, TokKind.Float, TokKind.Str,
+        TokKind.KwTrue, TokKind.KwFalse, TokKind.KwNull,
+        TokKind.KwReturn, TokKind.KwBreak, TokKind.KwContinue,
+        TokKind.RParen, TokKind.RBracket, TokKind.RBrace, TokKind.Question {
+            return true
+        }
+        else { return false }
+    }
+}

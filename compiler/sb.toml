@@ -1,0 +1,11 @@
+[package]
+name = "sbfmt"
+version = "0.1.0"
+entry = "src/main.sb"
+out = "sbfmt"
+test_dir = "tests"
+
+[paths]
+include = ["src"]
+
+[dependencies]

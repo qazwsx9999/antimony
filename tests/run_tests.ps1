@@ -4192,6 +4192,112 @@ if (Should-RunTest "phase38_macos_arm64_x64") {
     Write-Host "PASS [macos-25/25]   phase38_macos_arm64_x64"
 }
 
+# 47. Phase 39: Self-Hosting Stage 1 — Antimony Lexer & Canonical Formatter (compiler/)
+if (Should-RunTest "phase39_self_hosted_sbfmt") {
+    $compDir = Join-Path $root "compiler"
+    $sbfmtExe = Join-Path $tmp "phase39_sbfmt.exe"
+
+    Push-Location $compDir
+    try {
+        # 1. Verify compiler/ sources pass canonical formatting
+        $fchk = (& $sbc fmt --check 2>&1) -join "`n"
+        if ($LASTEXITCODE -ne 0) {
+            throw "FAIL [phase39_self_hosted_sbfmt]: sbc fmt --check in compiler/ failed:`n$fchk"
+        }
+
+        # 2. Run self-hosted unit tests (native x64 + LLVM -O3 when available)
+        $tNative = (& $sbc test 2>&1) -join "`n"
+        if ($LASTEXITCODE -ne 0) {
+            throw "FAIL [phase39_self_hosted_sbfmt]: sbc test in compiler/ failed:`n$tNative"
+        }
+        if (-not $Quick -and $hasClang) {
+            $tLlvm = (& $sbc test --llvm 2>&1) -join "`n"
+            if ($LASTEXITCODE -ne 0) {
+                throw "FAIL [phase39_self_hosted_sbfmt]: sbc test --llvm in compiler/ failed:`n$tLlvm"
+            }
+        }
+
+        # 3. Verify compiler/ type-checks cleanly for Linux x64 and macOS arm64
+        $cLin = (& $sbc check --target linux-x64 2>&1) -join "`n"
+        if ($LASTEXITCODE -ne 0) {
+            throw "FAIL [phase39_self_hosted_sbfmt]: sbc check --target linux-x64 failed:`n$cLin"
+        }
+        $cMac = (& $sbc check --target macos-arm64 2>&1) -join "`n"
+        if ($LASTEXITCODE -ne 0) {
+            throw "FAIL [phase39_self_hosted_sbfmt]: sbc check --target macos-arm64 failed:`n$cMac"
+        }
+
+        # 4. Build standalone self-hosted sbfmt executable
+        $bOut = (& $sbc build -o $sbfmtExe 2>&1) -join "`n"
+        if ($LASTEXITCODE -ne 0 -or !(Test-Path $sbfmtExe)) {
+            throw "FAIL [phase39_self_hosted_sbfmt]: sbc build in compiler/ failed:`n$bOut"
+        }
+    } finally {
+        Pop-Location
+    }
+
+    # 5. Run self-hosted sbfmt --selftest and --check on compiler/src/*.sb
+    $st = (& $sbfmtExe --selftest 2>&1) -join "`n"
+    if ($LASTEXITCODE -ne 0 -or $st -notmatch "sbfmt selftest ok") {
+        throw "FAIL [phase39_self_hosted_sbfmt]: sbfmt --selftest failed:`n$st"
+    }
+    $compSrcs = Get-ChildItem -Path (Join-Path $compDir "src") -Filter "*.sb" | ForEach-Object { $_.FullName }
+    $sc = (& $sbfmtExe --check @compSrcs 2>&1) -join "`n"
+    if ($LASTEXITCODE -ne 0) {
+        throw "FAIL [phase39_self_hosted_sbfmt]: sbfmt --check on compiler/src/*.sb failed:`n$sc"
+    }
+
+    # 6. Raw byte-for-byte parity check: self-hosted sbfmt vs C sbc fmt
+    $diffFiles = @(
+        (Join-Path $root "std\vec.sb"),
+        (Join-Path $root "std\json.sb"),
+        (Join-Path $root "std\http.sb"),
+        (Join-Path $root "std\thread.sb"),
+        (Join-Path $compDir "src\lexer.sb"),
+        (Join-Path $compDir "src\fmt.sb")
+    )
+    $outC  = Join-Path $tmp "phase39_c.out"
+    $outSb = Join-Path $tmp "phase39_sb.out"
+    foreach ($df in $diffFiles) {
+        cmd /c "`"$sbc`" fmt `"$df`" > `"$outC`""
+        $eC = $LASTEXITCODE
+        cmd /c "`"$sbfmtExe`" `"$df`" > `"$outSb`""
+        $eSb = $LASTEXITCODE
+        if ($eC -ne 0 -or $eSb -ne 0) {
+            throw "FAIL [phase39_self_hosted_sbfmt]: formatter exit mismatch on $df (c=$eC sb=$eSb)"
+        }
+        $bC  = [System.IO.File]::ReadAllBytes($outC)
+        $bSb = [System.IO.File]::ReadAllBytes($outSb)
+        if ($bC.Length -ne $bSb.Length) {
+            throw "FAIL [phase39_self_hosted_sbfmt]: byte length mismatch on $df (c=$($bC.Length) sb=$($bSb.Length))"
+        }
+        for ($bi = 0; $bi -lt $bC.Length; $bi++) {
+            if ($bC[$bi] -ne $bSb[$bi]) {
+                throw "FAIL [phase39_self_hosted_sbfmt]: byte $bi differs on $df (c=$($bC[$bi]) sb=$($bSb[$bi]))"
+            }
+        }
+    }
+
+    # 7. Verify -w in-place formatting + --check round-trip
+    $messy = Join-Path $tmp "phase39_messy.sb"
+    [System.IO.File]::WriteAllText($messy, "fn   add(a:i64,b:i64):i64{`nreturn a+b`n}`n")
+    $chkBefore = (& $sbfmtExe --check $messy 2>&1) -join "`n"
+    if ($LASTEXITCODE -eq 0) {
+        throw "FAIL [phase39_self_hosted_sbfmt]: sbfmt --check should fail on unformatted file"
+    }
+    $wOut = (& $sbfmtExe -w $messy 2>&1) -join "`n"
+    if ($LASTEXITCODE -ne 0) {
+        throw "FAIL [phase39_self_hosted_sbfmt]: sbfmt -w failed:`n$wOut"
+    }
+    $chkAfter = (& $sbfmtExe --check $messy 2>&1) -join "`n"
+    if ($LASTEXITCODE -ne 0) {
+        throw "FAIL [phase39_self_hosted_sbfmt]: sbfmt --check after -w failed:`n$chkAfter"
+    }
+
+    $script:PassedCount++
+    Write-Host "PASS [self-host]     phase39_self_hosted_sbfmt"
+}
+
 if ($script:SkippedCount -gt 0) {
     Write-Host "`nAll $($script:PassedCount) selected tests passed ($($script:SkippedCount) skipped)."
 } else {

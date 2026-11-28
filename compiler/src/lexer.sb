@@ -1,0 +1,435 @@
+// =============================================================================
+// Antimony Self-Hosted Compiler (Stage 1): compiler/src/lexer.sb
+// Full Antimony lexical analyzer written in Antimony, matching `src/lexer.c`
+// (UTF-8 BOM skip, automatic newline statement termination, hex/bin/oct/float
+// literals, escaped & raw strings, char literals, and line/col diagnostics).
+// =============================================================================
+
+import "std/core.sb"
+import "std/str.sb"
+import "std/vec.sb"
+import "token.sb"
+
+pub struct LexError {
+    line: i32
+    col: i32
+    message: str
+}
+
+priv fn is_ident_start(b: u8): bool {
+    return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_ident_cont(b: u8): bool {
+    return is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn is_dec_digit(b: u8): bool {
+    return b >= '0' && b <= '9'
+}
+
+priv fn is_hex_char(b: u8): bool {
+    return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+// Tokenizes `src` into `out` (appending a trailing `TokKind.Eof` token).
+pub fn lex_source(src: str, out: *Vec[Token]): Result[i64, LexError] {
+    var n = len(src)
+    var i: i64 = 0
+    if n >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF {
+        i = 3
+    }
+
+    var line: i32 = 1
+    var col: i32 = 1
+    var prev_kind = TokKind.Eof
+
+    loop i < n {
+        var c = src[i]
+
+        // Horizontal whitespace
+        if c == ' ' || c == '\t' || c == '\r' {
+            i += 1
+            col += 1
+            continue
+        }
+
+        // Line comment (`// ...`)
+        if c == '/' && i + 1 < n && src[i + 1] == '/' {
+            loop i < n && src[i] != '\n' {
+                i += 1
+                col += 1
+            }
+            continue
+        }
+
+        // Newline: automatic statement termination when previous token can end a statement
+        if c == '\n' {
+            if triggers_term(prev_kind) {
+                out.push(Token { kind: TokKind.Term, start: i, length: 1, line: line, col: col })
+                prev_kind = TokKind.Term
+            }
+            i += 1
+            line += 1
+            col = 1
+            continue
+        }
+
+        var start = i
+        var start_line = line
+        var start_col = col
+
+        // Identifier or keyword
+        if is_ident_start(c) {
+            loop i < n && is_ident_cont(src[i]) {
+                i += 1
+                col += 1
+            }
+            var word = src[start..i]
+            var k = lookup_keyword(word)
+            out.push(Token { kind: k, start: start, length: i - start, line: start_line, col: start_col })
+            prev_kind = k
+            continue
+        }
+
+        // Numeric literal (int or float; supports 0x, 0b, 0o, underscores, scientific notation)
+        if is_dec_digit(c) {
+            var is_float = false
+            if c == '0' && i + 1 < n && (src[i + 1] == 'x' || src[i + 1] == 'X') {
+                i += 2
+                col += 2
+                var digits: i64 = 0
+                loop i < n && (is_hex_char(src[i]) || src[i] == '_') {
+                    if src[i] != '_' {
+                        digits += 1
+                    }
+                    i += 1
+                    col += 1
+                }
+                if digits == 0 {
+                    return .Err(LexError { line: start_line, col: start_col, message: "empty hex literal" })
+                }
+            } else if c == '0' && i + 1 < n && (src[i + 1] == 'b' || src[i + 1] == 'B') {
+                i += 2
+                col += 2
+                var digits: i64 = 0
+                loop i < n && (src[i] == '0' || src[i] == '1' || src[i] == '_') {
+                    if src[i] != '_' {
+                        digits += 1
+                    }
+                    i += 1
+                    col += 1
+                }
+                if digits == 0 {
+                    return .Err(LexError { line: start_line, col: start_col, message: "empty binary literal" })
+                }
+            } else if c == '0' && i + 1 < n && (src[i + 1] == 'o' || src[i + 1] == 'O') {
+                i += 2
+                col += 2
+                var digits: i64 = 0
+                loop i < n && ((src[i] >= '0' && src[i] <= '7') || src[i] == '_') {
+                    if src[i] != '_' {
+                        digits += 1
+                    }
+                    i += 1
+                    col += 1
+                }
+                if digits == 0 {
+                    return .Err(LexError { line: start_line, col: start_col, message: "empty octal literal" })
+                }
+            } else {
+                loop i < n && (is_dec_digit(src[i]) || src[i] == '_') {
+                    i += 1
+                    col += 1
+                }
+                if i + 1 < n && src[i] == '.' && src[i + 1] != '.' && is_dec_digit(src[i + 1]) {
+                    is_float = true
+                    i += 1
+                    col += 1
+                    loop i < n && (is_dec_digit(src[i]) || src[i] == '_') {
+                        i += 1
+                        col += 1
+                    }
+                }
+                if i < n && (src[i] == 'e' || src[i] == 'E') {
+                    is_float = true
+                    i += 1
+                    col += 1
+                    if i < n && (src[i] == '+' || src[i] == '-') {
+                        i += 1
+                        col += 1
+                    }
+                    var edigits: i64 = 0
+                    loop i < n && (is_dec_digit(src[i]) || src[i] == '_') {
+                        if src[i] != '_' {
+                            edigits += 1
+                        }
+                        i += 1
+                        col += 1
+                    }
+                    if edigits == 0 {
+                        return .Err(LexError { line: start_line, col: start_col, message: "expected exponent digits" })
+                    }
+                }
+            }
+            var nk = TokKind.Int
+            if is_float {
+                nk = TokKind.Float
+            }
+            out.push(Token { kind: nk, start: start, length: i - start, line: start_line, col: start_col })
+            prev_kind = nk
+            continue
+        }
+
+        // Escaped string literal ("...")
+        if c == '"' {
+            i += 1
+            col += 1
+            var closed = false
+            loop i < n {
+                var sc = src[i]
+                if sc == '"' {
+                    i += 1
+                    col += 1
+                    closed = true
+                    break
+                }
+                if sc == '\n' {
+                    return .Err(LexError { line: start_line, col: start_col, message: "unterminated string literal" })
+                }
+                if sc == '\\' && i + 1 < n {
+                    i += 2
+                    col += 2
+                } else {
+                    i += 1
+                    col += 1
+                }
+            }
+            if !closed {
+                return .Err(LexError { line: start_line, col: start_col, message: "unterminated string literal" })
+            }
+            out.push(Token { kind: TokKind.Str, start: start, length: i - start, line: start_line, col: start_col })
+            prev_kind = TokKind.Str
+            continue
+        }
+
+        // Raw string literal (`...`, may span lines)
+        if c == '`' {
+            i += 1
+            col += 1
+            var closed = false
+            loop i < n {
+                var rc = src[i]
+                i += 1
+                if rc == '`' {
+                    col += 1
+                    closed = true
+                    break
+                }
+                if rc == '\n' {
+                    line += 1
+                    col = 1
+                } else {
+                    col += 1
+                }
+            }
+            if !closed {
+                return .Err(LexError { line: start_line, col: start_col, message: "unterminated raw string literal" })
+            }
+            out.push(Token { kind: TokKind.Str, start: start, length: i - start, line: start_line, col: start_col })
+            prev_kind = TokKind.Str
+            continue
+        }
+
+        // Character literal ('a', '\n', '\x41') -> untyped integer token
+        if c == '\'' {
+            i += 1
+            col += 1
+            if i >= n || src[i] == '\'' || src[i] == '\n' {
+                return .Err(LexError { line: start_line, col: start_col, message: "empty or unterminated character literal" })
+            }
+            if src[i] == '\\' {
+                i += 1
+                col += 1
+                if i >= n {
+                    return .Err(LexError { line: start_line, col: start_col, message: "unterminated character escape" })
+                }
+                if src[i] == 'x' {
+                    i += 3
+                    col += 3
+                } else {
+                    i += 1
+                    col += 1
+                }
+            } else {
+                i += 1
+                col += 1
+            }
+            if i >= n || src[i] != '\'' {
+                return .Err(LexError { line: start_line, col: start_col, message: "unterminated or multi-character literal" })
+            }
+            i += 1
+            col += 1
+            out.push(Token { kind: TokKind.Int, start: start, length: i - start, line: start_line, col: start_col })
+            prev_kind = TokKind.Int
+            continue
+        }
+
+        // 3-character operators
+        if i + 2 < n {
+            var c1 = src[i + 1]
+            var c2 = src[i + 2]
+            if c == '<' && c1 == '<' && c2 == '=' {
+                out.push(Token { kind: TokKind.ShlAssign, start: start, length: 3, line: start_line, col: start_col })
+                prev_kind = TokKind.ShlAssign
+                i += 3
+                col += 3
+                continue
+            }
+            if c == '>' && c1 == '>' && c2 == '=' {
+                out.push(Token { kind: TokKind.ShrAssign, start: start, length: 3, line: start_line, col: start_col })
+                prev_kind = TokKind.ShrAssign
+                i += 3
+                col += 3
+                continue
+            }
+            if c == '+' && c1 == '%' && c2 == '=' {
+                out.push(Token { kind: TokKind.PlusWAssign, start: start, length: 3, line: start_line, col: start_col })
+                prev_kind = TokKind.PlusWAssign
+                i += 3
+                col += 3
+                continue
+            }
+            if c == '-' && c1 == '%' && c2 == '=' {
+                out.push(Token { kind: TokKind.MinusWAssign, start: start, length: 3, line: start_line, col: start_col })
+                prev_kind = TokKind.MinusWAssign
+                i += 3
+                col += 3
+                continue
+            }
+            if c == '*' && c1 == '%' && c2 == '=' {
+                out.push(Token { kind: TokKind.StarWAssign, start: start, length: 3, line: start_line, col: start_col })
+                prev_kind = TokKind.StarWAssign
+                i += 3
+                col += 3
+                continue
+            }
+        }
+
+        // 2-character operators
+        if i + 1 < n {
+            var c1 = src[i + 1]
+            var k2 = TokKind.Eof
+            if c == '.' && c1 == '.' {
+                k2 = TokKind.DotDot
+            } else if c == '=' && c1 == '=' {
+                k2 = TokKind.Eq
+            } else if c == '!' && c1 == '=' {
+                k2 = TokKind.Ne
+            } else if c == '<' && c1 == '=' {
+                k2 = TokKind.Le
+            } else if c == '>' && c1 == '=' {
+                k2 = TokKind.Ge
+            } else if c == '&' && c1 == '&' {
+                k2 = TokKind.AndAnd
+            } else if c == '|' && c1 == '|' {
+                k2 = TokKind.OrOr
+            } else if c == '<' && c1 == '<' {
+                k2 = TokKind.Shl
+            } else if c == '>' && c1 == '>' {
+                k2 = TokKind.Shr
+            } else if c == '+' && c1 == '%' {
+                k2 = TokKind.PlusW
+            } else if c == '-' && c1 == '%' {
+                k2 = TokKind.MinusW
+            } else if c == '*' && c1 == '%' {
+                k2 = TokKind.StarW
+            } else if c == '+' && c1 == '=' {
+                k2 = TokKind.PlusAssign
+            } else if c == '-' && c1 == '=' {
+                k2 = TokKind.MinusAssign
+            } else if c == '*' && c1 == '=' {
+                k2 = TokKind.StarAssign
+            } else if c == '/' && c1 == '=' {
+                k2 = TokKind.SlashAssign
+            } else if c == '%' && c1 == '=' {
+                k2 = TokKind.PercentAssign
+            } else if c == '&' && c1 == '=' {
+                k2 = TokKind.AmpAssign
+            } else if c == '|' && c1 == '=' {
+                k2 = TokKind.PipeAssign
+            } else if c == '^' && c1 == '=' {
+                k2 = TokKind.CaretAssign
+            }
+            if k2 != TokKind.Eof {
+                out.push(Token { kind: k2, start: start, length: 2, line: start_line, col: start_col })
+                prev_kind = k2
+                i += 2
+                col += 2
+                continue
+            }
+        }
+
+        // Single-character punctuation & operators
+        var k1 = TokKind.Eof
+        if c == '(' {
+            k1 = TokKind.LParen
+        } else if c == ')' {
+            k1 = TokKind.RParen
+        } else if c == '{' {
+            k1 = TokKind.LBrace
+        } else if c == '}' {
+            k1 = TokKind.RBrace
+        } else if c == '[' {
+            k1 = TokKind.LBracket
+        } else if c == ']' {
+            k1 = TokKind.RBracket
+        } else if c == ',' {
+            k1 = TokKind.Comma
+        } else if c == ';' {
+            k1 = TokKind.Semi
+        } else if c == ':' {
+            k1 = TokKind.Colon
+        } else if c == '.' {
+            k1 = TokKind.Dot
+        } else if c == '?' {
+            k1 = TokKind.Question
+        } else if c == '+' {
+            k1 = TokKind.Plus
+        } else if c == '-' {
+            k1 = TokKind.Minus
+        } else if c == '*' {
+            k1 = TokKind.Star
+        } else if c == '/' {
+            k1 = TokKind.Slash
+        } else if c == '%' {
+            k1 = TokKind.Percent
+        } else if c == '&' {
+            k1 = TokKind.Amp
+        } else if c == '|' {
+            k1 = TokKind.Pipe
+        } else if c == '^' {
+            k1 = TokKind.Caret
+        } else if c == '~' {
+            k1 = TokKind.Tilde
+        } else if c == '!' {
+            k1 = TokKind.Bang
+        } else if c == '<' {
+            k1 = TokKind.Lt
+        } else if c == '>' {
+            k1 = TokKind.Gt
+        } else if c == '=' {
+            k1 = TokKind.Assign
+        } else {
+            return .Err(LexError { line: start_line, col: start_col, message: "unexpected character" })
+        }
+
+        out.push(Token { kind: k1, start: start, length: 1, line: start_line, col: start_col })
+        prev_kind = k1
+        i += 1
+        col += 1
+    }
+
+    out.push(Token { kind: TokKind.Eof, start: n, length: 0, line: line, col: col })
+    return .Ok(out.len)
+}

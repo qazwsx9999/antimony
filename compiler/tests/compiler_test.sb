@@ -1,0 +1,65 @@
+// =============================================================================
+// compiler/tests/compiler_test.sb - Self-Hosted Lexer & Formatter Unit Tests
+// =============================================================================
+
+import "std/core.sb"
+import "std/str.sb"
+import "std/vec.sb"
+import "std/testing.sb"
+import "token.sb"
+import "lexer.sb"
+import "fmt.sb"
+
+fn test_lexer_tokens_and_terminators() {
+    var src = "var x = 0xFF +% 1_000\nreturn x?\n"
+    var toks: Vec[Token]
+    toks.init(16)
+    defer toks.free()
+
+    var count = assert_ok(lex_source(src, &toks), "lex_source")
+    assert_true(count >= 10, "token count")
+    assert_eq(toks.get(0).kind, TokKind.KwVar, "var kw")
+    assert_eq(toks.get(1).lexeme(src), "x", "ident x")
+    assert_eq(toks.get(2).kind, TokKind.Assign, "assign")
+    assert_eq(toks.get(3).kind, TokKind.Int, "hex int")
+    assert_eq(toks.get(4).kind, TokKind.PlusW, "+% op")
+    assert_eq(toks.get(5).kind, TokKind.Int, "dec int")
+    assert_eq(toks.get(6).kind, TokKind.Term, "auto newline term")
+    assert_eq(toks.get(7).kind, TokKind.KwReturn, "return kw")
+    assert_eq(toks.get(9).kind, TokKind.Question, "? op")
+    assert_eq(toks.get(toks.len - 1).kind, TokKind.Eof, "eof")
+}
+
+fn test_lexer_strings_chars_and_errors() {
+    var src = "const A = 'x'\nconst B = `raw\nline`\nconst C = \"hi\\n\"\n"
+    var toks: Vec[Token]
+    toks.init(16)
+    defer toks.free()
+    assert_ok(lex_source(src, &toks), "lex literals")
+    assert_eq(toks.get(3).kind, TokKind.Int, "char literal")
+    assert_eq(toks.get(8).kind, TokKind.Str, "raw string")
+
+    var bad: Vec[Token]
+    bad.init(8)
+    defer bad.free()
+    assert_err(lex_source("var s = \"unterminated\n", &bad), "unterminated str")
+    assert_err(lex_source("var h = 0x\n", &bad), "empty hex")
+}
+
+fn test_self_hosted_formatter_rules() {
+    var messy = "fn  (v:*Vec[T])  push(val:T){\nif v.len>=v.cap{\nv.reserve(v.len+1)\n}\nvar p=&v.data[0]\n*p=val\n}\n"
+    var expected = "fn (v: *Vec[T]) push(val: T) {\n    if v.len >= v.cap {\n        v.reserve(v.len + 1)\n    }\n    var p = &v.data[0]\n    *p = val\n}\n"
+
+    var out: StringBuilder
+    out.init(128)
+    defer out.free()
+    assert_ok(format_source(messy, &out), "format_source")
+    assert_eq(out.as_str(), expected, "formatted canonical output")
+
+    // Verify strict idempotence: fmt(fmt(x)) == fmt(x)
+    var out2: StringBuilder
+    out2.init(128)
+    defer out2.free()
+    assert_ok(format_source(out.as_str(), &out2), "format_source 2nd pass")
+    assert_eq(out2.as_str(), expected, "idempotent formatting")
+}

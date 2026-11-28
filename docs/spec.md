@@ -676,4 +676,4 @@ Planned work:
 1. Strings: an ownership/allocation design beyond `str` views and `std/str.sb`'s `StringBuilder`.
 2. Ranges as first-class values (currently valid only in `loop` headers, §6.6).
 3. A `fast` build mode in which overflow is undefined behavior (§8.3).
-4. Additional targets (Linux ELF, macOS Mach-O) and self-hosting.
+4. Complete self-hosting (`compiler/` Stage 1 implements the Antimony lexer and byte-for-byte canonical formatter `sbfmt` in Antimony; parser, type checker, and code generator stages remain).
