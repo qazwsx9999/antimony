@@ -1,0 +1,121 @@
+// =============================================================================
+// Antimony PAL: std/pal/os_macos.sb
+// macOS Darwin console streams, _NSGetArgc/_NSGetArgv, getenv, and getcwd.
+// =============================================================================
+
+import "std/mem.sb"
+import "std/str.sb"
+
+const PAL_OS_STDIN_FD: i32 = 0
+const PAL_OS_STDOUT_FD: i32 = 1
+const PAL_OS_STDERR_FD: i32 = 2
+
+priv extern "/usr/lib/libSystem.B.dylib" {
+    fn read(fd: i32, buf: *u8, count: usize): isize
+    fn write(fd: i32, buf: *const u8, count: usize): isize
+    fn getenv(name: *const u8): *const u8
+    fn getcwd(buf: *u8, size: usize): *u8
+    fn _NSGetArgc(): *i32
+    fn _NSGetArgv(): ***const u8
+}
+
+priv var g_mac_cmdline_str: *u8 = null
+priv var g_mac_cmdline_len: i64 = -1
+
+pub fn pal_write_stdout(data: *const u8, n: usize) {
+    var off: usize = 0
+    loop off < n {
+        var w = write(PAL_OS_STDOUT_FD, data + off, n - off)
+        if w <= 0 {
+            return
+        }
+        off += usize(w)
+    }
+}
+
+pub fn pal_write_stderr(data: *const u8, n: usize) {
+    var off: usize = 0
+    loop off < n {
+        var w = write(PAL_OS_STDERR_FD, data + off, n - off)
+        if w <= 0 {
+            return
+        }
+        off += usize(w)
+    }
+}
+
+pub fn pal_read_stdin(buf: *u8, n: usize): i64 {
+    var r = read(PAL_OS_STDIN_FD, buf, n)
+    if r < 0 {
+        return -1
+    }
+    return i64(r)
+}
+
+pub fn pal_use_parsed_args(): bool {
+    return false
+}
+
+pub fn pal_arg_count(): i32 {
+    var p = _NSGetArgc()
+    if p == null {
+        return 0
+    }
+    return *p
+}
+
+pub fn pal_arg_at(index: i32): str {
+    var argc = pal_arg_count()
+    if index < 0 || index >= argc {
+        return ""
+    }
+    var argv_p = _NSGetArgv()
+    if argv_p == null || *argv_p == null {
+        return ""
+    }
+    var argv = *argv_p
+    return cstr_to_str(argv[index])
+}
+
+pub fn pal_cmd_line(): str {
+    if g_mac_cmdline_len < 0 {
+        var sb: StringBuilder
+        sb.init(128)
+        var argc = pal_arg_count()
+        loop i in 0..argc {
+            if i > 0 {
+                sb.append_byte(' ')
+            }
+            sb.append(pal_arg_at(i32(i)))
+        }
+        g_mac_cmdline_str = sb.buf
+        g_mac_cmdline_len = i64(sb.len)
+    }
+    if g_mac_cmdline_str == null || g_mac_cmdline_len <= 0 {
+        return ""
+    }
+    return str_from_ptr(g_mac_cmdline_str, usize(g_mac_cmdline_len))
+}
+
+pub fn pal_getenv_into(name: *const u8, buf: *u8, cap: usize): i64 {
+    var val = getenv(name)
+    if val == null {
+        return -1
+    }
+    var n = cstr_len(val)
+    if n >= cap {
+        return -1
+    }
+    if n > 0 {
+        copy_mem(buf, val, n)
+    }
+    buf[n] = 0
+    return i64(n)
+}
+
+pub fn pal_cwd_into(buf: *u8, cap: usize): i64 {
+    if getcwd(buf, cap) == null {
+        return -1
+    }
+    return i64(cstr_len(buf))
+}

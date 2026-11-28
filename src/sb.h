@@ -438,8 +438,18 @@ typedef struct {
 
 typedef enum {
     TARGET_WINDOWS_X64 = 0,
-    TARGET_LINUX_X64   = 1
+    TARGET_LINUX_X64   = 1,
+    TARGET_MACOS_ARM64 = 2,
+    TARGET_MACOS_X64   = 3
 } TargetOs;
+
+static inline bool target_is_posix(TargetOs t) {
+    return t != TARGET_WINDOWS_X64;
+}
+
+static inline bool target_is_macos(TargetOs t) {
+    return t == TARGET_MACOS_ARM64 || t == TARGET_MACOS_X64;
+}
 
 Image codegen(Program *prog, bool release);
 void write_pe(const char *path, Image *img);

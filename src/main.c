@@ -2,10 +2,10 @@
 //
 // Usage:
 //   sbc init [project-name]
-//   sbc [build] [<file.sb>] [-o <out>] [--target windows-x64|linux-x64] [--release] [--llvm | -O3] [--emit-llvm] [--run]
+//   sbc [build] [<file.sb>] [-o <out>] [--target windows-x64|linux-x64|macos-arm64|macos-x64] [--release] [--llvm | -O3] [--emit-llvm] [--run]
 //   sbc run [<file.sb>] [--release] [--llvm | -O3]
 //   sbc test [<file.sb> | <dir>] [--filter <pat> | -f <pat>] [--release] [--llvm | -O3]
-//   sbc check [--lib] [--target windows-x64|linux-x64] [<file.sb>]
+//   sbc check [--lib] [--target windows-x64|linux-x64|macos-arm64|macos-x64] [<file.sb>]
 //   sbc fmt [-w | --write] [--check] [--stdin | <file.sb>...]
 //   sbc doc [<file.sb> | <dir>] [-o <out-dir>] [--format html|md] [--title <title>] [--private]
 //   sbc lsp
@@ -24,14 +24,31 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #endif
 
 static TargetOs default_host_target(void) {
 #ifdef _WIN32
     return TARGET_WINDOWS_X64;
+#elif defined(__APPLE__) && defined(__aarch64__)
+    return TARGET_MACOS_ARM64;
+#elif defined(__APPLE__)
+    return TARGET_MACOS_X64;
 #else
     return TARGET_LINUX_X64;
 #endif
+}
+
+static const char *target_os_name(TargetOs target) {
+    switch (target) {
+        case TARGET_WINDOWS_X64: return "windows-x64";
+        case TARGET_LINUX_X64:   return "linux-x64";
+        case TARGET_MACOS_ARM64: return "macos-arm64";
+        case TARGET_MACOS_X64:   return "macos-x64";
+    }
+    return "unknown";
 }
 
 static TargetOs parse_target_os(const char *s) {
@@ -41,7 +58,13 @@ static TargetOs parse_target_os(const char *s) {
     if (sb_stricmp(s, "linux-x64") == 0 || sb_stricmp(s, "linux") == 0) {
         return TARGET_LINUX_X64;
     }
-    die("unknown target '%s' (supported: windows-x64, linux-x64)", s);
+    if (sb_stricmp(s, "macos-arm64") == 0 || sb_stricmp(s, "darwin-arm64") == 0 || sb_stricmp(s, "macos") == 0) {
+        return TARGET_MACOS_ARM64;
+    }
+    if (sb_stricmp(s, "macos-x64") == 0 || sb_stricmp(s, "darwin-x64") == 0) {
+        return TARGET_MACOS_X64;
+    }
+    die("unknown target '%s' (supported: windows-x64, linux-x64, macos-arm64, macos-x64)", s);
 }
 
 static double now_ms(void) {
@@ -184,10 +207,11 @@ static char *try_open_module(const char *prefix, const char *raw_path, char *out
         }
     }
 
-    // Target-OS suffix fallback: e.g. `pal/mem.sb` -> `pal/mem_windows.sb` or `pal/mem_linux.sb`.
+    // Target-OS suffix fallback: e.g. `pal/mem.sb` -> `pal/mem_windows.sb`, `_linux.sb`, or `_macos.sb`.
     size_t stem_len = has_sb_ext ? (clen - 3) : clen;
     if (stem_len > 0 && stem_len < 1000) {
-        const char *os_suffix = (g_load_target == TARGET_LINUX_X64) ? "_linux" : "_windows";
+        const char *os_suffix = target_is_macos(g_load_target) ? "_macos"
+                              : (g_load_target == TARGET_LINUX_X64 ? "_linux" : "_windows");
         char os_path[1040];
         snprintf(os_path, sizeof(os_path), "%.*s%s.sb", (int)stem_len, out_path, os_suffix);
         src = read_entire_file_or_null(os_path);
@@ -248,6 +272,12 @@ static void load_module_recursive(const char *raw_path, const char *base_dir,
         char exe_path[1024], exe_dir[1024];
 #ifdef _WIN32
         if (GetModuleFileNameA(NULL, exe_path, sizeof(exe_path)) > 0) {
+            extract_dir(exe_path, exe_dir, sizeof(exe_dir));
+            src = try_open_module(exe_dir, raw_path, candidate, sizeof(candidate));
+        }
+#elif defined(__APPLE__)
+        uint32_t esz = (uint32_t)sizeof(exe_path);
+        if (_NSGetExecutablePath(exe_path, &esz) == 0) {
             extract_dir(exe_path, exe_dir, sizeof(exe_dir));
             src = try_open_module(exe_dir, raw_path, candidate, sizeof(candidate));
         }
@@ -326,6 +356,12 @@ bool resolve_import_path_for_lsp(const char *raw_path, const char *base_dir, Tar
         char exe_path[1024], exe_dir[1024];
 #ifdef _WIN32
         if (GetModuleFileNameA(NULL, exe_path, sizeof(exe_path)) > 0) {
+            extract_dir(exe_path, exe_dir, sizeof(exe_dir));
+            src = try_open_module(exe_dir, raw_path, out_buf, out_cap);
+        }
+#elif defined(__APPLE__)
+        uint32_t esz = (uint32_t)sizeof(exe_path);
+        if (_NSGetExecutablePath(exe_path, &esz) == 0) {
             extract_dir(exe_path, exe_dir, sizeof(exe_dir));
             src = try_open_module(exe_dir, raw_path, out_buf, out_cap);
         }
@@ -412,6 +448,10 @@ static char *default_output_path(const char *input, TargetOs target, bool emit_i
 static void print_version(void) {
 #ifdef _WIN32
     printf("sbc %s (Antimony, Windows x64)\n", SB_VERSION);
+#elif defined(__APPLE__) && defined(__aarch64__)
+    printf("sbc %s (Antimony, macOS arm64)\n", SB_VERSION);
+#elif defined(__APPLE__)
+    printf("sbc %s (Antimony, macOS x64)\n", SB_VERSION);
 #elif defined(__linux__)
     printf("sbc %s (Antimony, Linux x64)\n", SB_VERSION);
 #else
@@ -426,10 +466,10 @@ static void usage(int exit_code) {
         "\n"
         "Usage:\n"
         "  sbc init [project-name]\n"
-        "  sbc [build] [<file.sb>] [-o <out>] [--target windows-x64|linux-x64] [--release] [--llvm | -O3] [--emit-llvm] [--run]\n"
+        "  sbc [build] [<file.sb>] [-o <out>] [--target windows-x64|linux-x64|macos-arm64|macos-x64] [--release] [--llvm | -O3] [--emit-llvm] [--run]\n"
         "  sbc run [<file.sb>] [--release] [--llvm | -O3]\n"
         "  sbc test [<file.sb> | <dir>] [--filter <pat> | -f <pat>] [--release] [--llvm | -O3]\n"
-        "  sbc check [--lib] [--target windows-x64|linux-x64] [<file.sb>]\n"
+        "  sbc check [--lib] [--target windows-x64|linux-x64|macos-arm64|macos-x64] [<file.sb>]\n"
         "  sbc fmt [-w | --write] [--check] [--stdin | <file.sb>...]\n"
         "  sbc doc [<file.sb> | <dir>] [-o <out-dir>] [--format html|md] [--title <title>] [--private]\n"
         "  sbc lsp\n"
@@ -760,7 +800,7 @@ static int run_test_cmd(int argc, char **argv) {
             usage(1);
         }
     }
-    if (target == TARGET_LINUX_X64) use_llvm = true;
+    if (target_is_posix(target)) use_llvm = true;
 
     // Single file mode: preserve exact output format
     if (input && !sb_is_directory(input)) {
@@ -911,7 +951,7 @@ int main(int argc, char **argv) {
         set_active_project_from(input);
     }
     if (!output) output = default_output_path(input, target, emit_ir);
-    if (target == TARGET_LINUX_X64 && !emit_ir) {
+    if (target_is_posix(target) && !emit_ir) {
         use_llvm = true;
     }
 
@@ -939,7 +979,7 @@ int main(int argc, char **argv) {
     double ms = now_ms() - t0;
     fprintf(stderr, "compiled %s -> %s (%.2f ms, %s, %s%s)\n",
             input, output, ms,
-            target == TARGET_LINUX_X64 ? "linux-x64" : "windows-x64",
+            target_os_name(target),
             release ? "release" : "debug",
             use_llvm ? ", llvm" : (emit_ir ? ", llvm-ir" : ""));
 

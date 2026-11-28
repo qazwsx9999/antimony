@@ -1,0 +1,13 @@
+// =============================================================================
+// Antimony PAL: std/pal/rand_macos.sb
+// macOS Darwin arc4random_buf CSPRNG primitive via libSystem.B.dylib.
+// =============================================================================
+
+priv extern "/usr/lib/libSystem.B.dylib" {
+    fn arc4random_buf(buf: *u8, nbytes: usize)
+}
+
+pub fn pal_os_random_bytes(buf: *u8, n: usize): bool {
+    arc4random_buf(buf, n)
+    return true
+}

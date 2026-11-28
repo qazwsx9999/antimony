@@ -26,6 +26,10 @@
 static TargetOs lsp_host_target(void) {
 #ifdef _WIN32
     return TARGET_WINDOWS_X64;
+#elif defined(__APPLE__) && defined(__aarch64__)
+    return TARGET_MACOS_ARM64;
+#elif defined(__APPLE__)
+    return TARGET_MACOS_X64;
 #else
     return TARGET_LINUX_X64;
 #endif

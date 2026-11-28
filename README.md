@@ -49,7 +49,7 @@ fn main() {
 
 ### Requirements
 
-- **Windows x64** (native PE32+ backend + optional LLVM `-O3` backend) or **Linux x64** (LLVM x86-64 ELF backend + Windows PE32+ cross-compilation) — with **all 25 `std/` modules** supported on both platforms via `std/pal/`.
+- **Windows x64** (native PE32+ backend + optional LLVM `-O3`), **Linux x64** (LLVM ELF), and **macOS arm64 / x64** (LLVM Mach-O) — with **all 25 `std/` modules** supported on all three operating systems via `std/pal/` plus direct cross-compilation to Windows PE32+ `.exe`.
 - A C11 compiler to build `sbc` — tested with **MinGW-w64 GCC 13** (Windows) and **GCC / Clang** (Linux).
 - *Optional on Windows, required on Linux:* **LLVM/Clang** (`clang`). On Windows, `sbc` looks for `clang.exe` in `C:\Program Files\LLVM\bin`, `C:\msys64\clang64\bin`, `C:\msys64\mingw64\bin`, and on `PATH`.
 
@@ -91,10 +91,10 @@ fn main() {
 
 ```
 sbc init [project-name]
-sbc [build] [<file.sb>] [-o <out>] [--target windows-x64|linux-x64] [--release] [--llvm | -O3] [--emit-llvm] [--run]
+sbc [build] [<file.sb>] [-o <out>] [--target windows-x64|linux-x64|macos-arm64|macos-x64] [--release] [--llvm | -O3] [--emit-llvm] [--run]
 sbc run [<file.sb>] [--release] [--llvm | -O3]
 sbc test [<file.sb> | <dir>] [--filter <pat> | -f <pat>] [--release] [--llvm | -O3]
-sbc check [--lib] [--target windows-x64|linux-x64] [<file.sb>]
+sbc check [--lib] [--target windows-x64|linux-x64|macos-arm64|macos-x64] [<file.sb>]
 sbc fmt [-w | --write] [--check] [--stdin | <file.sb>...]
 sbc doc [<file.sb> | <dir>] [-o <out-dir>] [--format html|md] [--title <title>] [--private]
 sbc lsp
@@ -105,7 +105,7 @@ sbc --version | --help
 |---|---|
 | `sbc init [name]` | Scaffold a new project with `sb.toml`, `src/main.sb`, `tests/main_test.sb`, and `.gitignore`. |
 | `sbc [build] [<file.sb>]` | Debug build (native PE32+ on Windows; LLVM ELF on Linux). Omit `<file.sb>` inside a `sb.toml` project to build its configured entry point. |
-| `--target <os>` | Select target platform: `windows-x64` or `linux-x64` (supports cross-compiling Windows PE32+ `.exe` directly from Linux, or emitting Linux LLVM IR from Windows). |
+| `--target <os>` | Select target platform: `windows-x64`, `linux-x64`, `macos-arm64`, or `macos-x64` (cross-compile Windows `.exe` from Linux/macOS or emit cross-target LLVM IR). |
 | `sbc run [<file.sb>]` | Compile and execute immediately (uses `sb.toml` when `<file.sb>` is omitted). |
 | `sbc test [<file.sb> \| <dir>]` | Discover and run `fn test_*()` unit tests in a file, directory, or entire `sb.toml` project (`*_test.sb`), with `--filter`, `--release`, and `--llvm`. |
 | `sbc check [--lib] [--target windows-x64\|linux-x64] [<file.sb>]` | Fast type-check only (no codegen, no output file). Pass `--lib` for library modules without `fn main()`. |
@@ -196,7 +196,7 @@ editors/      VS Code extension (highlighting, live diagnostics, sbc fmt, outlin
 
 ## Status
 
-The core language is complete and specified in [docs/spec.md](docs/spec.md). Both **Windows x64** (native PE32+ + LLVM `-O3`) and **Linux x64** (LLVM x86-64 System V ELF + POSIX FFI + Windows cross-compilation) have **100% parity across all 25 `std/` modules** (including threads, processes, sockets, HTTP/1.1, filesystem, and JSON) and are verified in CI. Planned work — including macOS support, an LSP server, and self-hosting — is tracked in [§13 of the specification](docs/spec.md#13-open-items).
+The core language is complete and specified in [docs/spec.md](docs/spec.md). **Windows x64** (native PE32+ + LLVM `-O3`), **Linux x64** (LLVM ELF), and **macOS arm64 / x64** (LLVM Mach-O) all have **100% parity across all 25 `std/` modules** (threads, processes, sockets, HTTP/1.1, filesystem, JSON) plus built-in `sbc lsp`, `sb.toml`/`sbc init`, `sbc fmt`, `sbc test`, and `sbc doc`, all verified in CI. Planned work is tracked in [§13 of the specification](docs/spec.md#13-open-items).
 
 ## License
 

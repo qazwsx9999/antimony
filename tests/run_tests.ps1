@@ -4106,6 +4106,92 @@ if (Should-RunTest "phase37_sbc_doc") {
     Write-Host "PASS [doc]           phase37_sbc_doc"
 }
 
+# 46. Phase 38: Full macOS arm64 & x64 Target Support (25/25 std/ + Mach-O 64-bit Cross-Compilation)
+if (Should-RunTest "phase38_macos_arm64_x64") {
+    # 1. Type-check all 25 std/*.sb modules for macos-arm64
+    $allStd = Get-ChildItem -Path (Join-Path $root "std") -Filter "*.sb"
+    foreach ($sf in $allStd) {
+        $cout = (& $sbc check --lib --target macos-arm64 $sf.FullName 2>&1) -join "`n"
+        if ($LASTEXITCODE -ne 0) {
+            throw "FAIL [phase38_macos_arm64_x64]: sbc check --lib --target macos-arm64 $($sf.Name) failed:`n$cout"
+        }
+    }
+
+    # 2. Check formatting of all std/pal/*_macos.sb shims
+    $macPals = Get-ChildItem -Path (Join-Path $root "std\pal") -Filter "*_macos.sb" | ForEach-Object { $_.FullName }
+    if ($macPals.Count -lt 10) {
+        throw "FAIL [phase38_macos_arm64_x64]: expected 10 *_macos.sb PAL files, found $($macPals.Count)"
+    }
+    $fout = (& $sbc fmt --check @macPals 2>&1) -join "`n"
+    if ($LASTEXITCODE -ne 0) {
+        throw "FAIL [phase38_macos_arm64_x64]: sbc fmt --check *_macos.sb failed:`n$fout"
+    }
+
+    # 3. Emit macos-arm64 LLVM IR for flagship multithreaded HTTP server examples/sbhttpd.sb
+    $httpdPath = Join-Path $root "examples\sbhttpd.sb"
+    $httpdLl   = Join-Path $tmp "phase38_sbhttpd_macos_arm64.ll"
+    $comp1 = (& $sbc build $httpdPath --target macos-arm64 --emit-llvm -o $httpdLl 2>&1) -join "`n"
+    if ($LASTEXITCODE -ne 0 -or !(Test-Path $httpdLl)) {
+        throw "FAIL [phase38_macos_arm64_x64]: macos-arm64 IR emission for sbhttpd failed:`n$comp1"
+    }
+    $ll1 = Get-Content -Path $httpdLl -Raw
+    if ($ll1 -notmatch 'target triple = "arm64-apple-darwin"' -or
+        $ll1 -notmatch 'target datalayout = "e-m:o-' -or
+        $ll1 -notmatch '/usr/lib/libSystem\.B\.dylib' -or
+        $ll1 -notmatch 'pthread_create' -or
+        $ll1 -notmatch '_NSGetArgc') {
+        throw "FAIL [phase38_macos_arm64_x64]: sbhttpd macos-arm64 IR missing Darwin arm64 / libSystem symbols"
+    }
+    if ($ll1 -match 'kernel32\.dll|ws2_32\.dll|libc\.so\.6|libm\.so\.6|__errno_location') {
+        throw "FAIL [phase38_macos_arm64_x64]: sbhttpd macos-arm64 IR leaked Windows or Linux symbols"
+    }
+
+    # 4. Emit macos-x64 LLVM IR for examples/sbwc.sb
+    $sbwcPath = Join-Path $root "examples\sbwc.sb"
+    $sbwcLl   = Join-Path $tmp "phase38_sbwc_macos_x64.ll"
+    $comp2 = (& $sbc build $sbwcPath --target macos-x64 --emit-llvm -o $sbwcLl 2>&1) -join "`n"
+    if ($LASTEXITCODE -ne 0 -or !(Test-Path $sbwcLl)) {
+        throw "FAIL [phase38_macos_arm64_x64]: macos-x64 IR emission for sbwc failed:`n$comp2"
+    }
+    $ll2 = Get-Content -Path $sbwcLl -Raw
+    if ($ll2 -notmatch 'target triple = "x86_64-apple-darwin"' -or $ll2 -notmatch '/usr/lib/libSystem\.B\.dylib') {
+        throw "FAIL [phase38_macos_arm64_x64]: sbwc macos-x64 IR missing Darwin x86_64 triple/libSystem"
+    }
+
+    # 5. Cross-compile BOTH arm64-apple-darwin and x86_64-apple-darwin IR to real Mach-O 64-bit object files with Clang
+    $clangExe = $null
+    if (Test-Path "C:\Program Files\LLVM\bin\clang.exe") {
+        $clangExe = "C:\Program Files\LLVM\bin\clang.exe"
+    } else {
+        $cmd = Get-Command clang -ErrorAction SilentlyContinue
+        if ($cmd) { $clangExe = $cmd.Source }
+    }
+    if ($clangExe) {
+        $armObj = Join-Path $tmp "phase38_sbhttpd_arm64.o"
+        $clArm = (& $clangExe -O3 -c --target=arm64-apple-darwin $httpdLl -o $armObj 2>&1) -join "`n"
+        if ($LASTEXITCODE -ne 0 -or !(Test-Path $armObj)) {
+            throw "FAIL [phase38_macos_arm64_x64]: clang arm64-apple-darwin cross-compile failed:`n$clArm"
+        }
+        $ah = [System.IO.File]::ReadAllBytes($armObj)
+        if ($ah.Length -lt 4 -or $ah[0] -ne 0xCF -or $ah[1] -ne 0xFA -or $ah[2] -ne 0xED -or $ah[3] -ne 0xFE) {
+            throw "FAIL [phase38_macos_arm64_x64]: arm64 output missing Mach-O 64-bit magic (CF FA ED FE)"
+        }
+
+        $x64Obj = Join-Path $tmp "phase38_sbwc_x64.o"
+        $clX64 = (& $clangExe -O3 -c --target=x86_64-apple-darwin $sbwcLl -o $x64Obj 2>&1) -join "`n"
+        if ($LASTEXITCODE -ne 0 -or !(Test-Path $x64Obj)) {
+            throw "FAIL [phase38_macos_arm64_x64]: clang x86_64-apple-darwin cross-compile failed:`n$clX64"
+        }
+        $xh = [System.IO.File]::ReadAllBytes($x64Obj)
+        if ($xh.Length -lt 4 -or $xh[0] -ne 0xCF -or $xh[1] -ne 0xFA -or $xh[2] -ne 0xED -or $xh[3] -ne 0xFE) {
+            throw "FAIL [phase38_macos_arm64_x64]: x86_64 output missing Mach-O 64-bit magic (CF FA ED FE)"
+        }
+    }
+
+    $script:PassedCount++
+    Write-Host "PASS [macos-25/25]   phase38_macos_arm64_x64"
+}
+
 if ($script:SkippedCount -gt 0) {
     Write-Host "`nAll $($script:PassedCount) selected tests passed ($($script:SkippedCount) skipped)."
 } else {

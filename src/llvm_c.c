@@ -623,11 +623,20 @@ static void emit_llvm_int_ops_for_width(Buf *b, int bits, const char *smin, cons
 }
 
 static void emit_llvm_runtime_preamble(Buf *b, TargetOs target) {
-    if (target == TARGET_LINUX_X64) {
+    if (target_is_posix(target)) {
+        const char *datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128";
+        const char *triple = "x86_64-pc-linux-gnu";
+        if (target == TARGET_MACOS_ARM64) {
+            datalayout = "e-m:o-i64:64-i128:128-n32:64-S128";
+            triple = "arm64-apple-darwin";
+        } else if (target == TARGET_MACOS_X64) {
+            datalayout = "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128";
+            triple = "x86_64-apple-darwin";
+        }
         bprintf(b,
             "; ModuleID = 'antimony_module'\n"
-            "target datalayout = \"e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\"\n"
-            "target triple = \"x86_64-pc-linux-gnu\"\n\n"
+            "target datalayout = \"%s\"\n"
+            "target triple = \"%s\"\n\n"
             "%%sb.slice = type { ptr, i64 }\n"
             "@.str.nl        = private unnamed_addr constant [2 x i8] c\"\\0A\\00\", align 1\n"
             "@.str.true_raw  = private unnamed_addr constant [5 x i8] c\"true\\00\", align 1\n"
@@ -639,7 +648,8 @@ static void emit_llvm_runtime_preamble(Buf *b, TargetOs target) {
             "declare i32 @memcmp(ptr, ptr, i64)\n"
             "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1 immarg)\n"
             "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1 immarg)\n"
-            "declare i1 @llvm.expect.i1(i1, i1)\n\n"
+            "declare i1 @llvm.expect.i1(i1, i1)\n\n",
+            datalayout, triple
         );
     } else {
         bprintf(b,
@@ -678,7 +688,7 @@ static void emit_llvm_runtime_preamble(Buf *b, TargetOs target) {
             bits, bits, bits, bits, bits, bits, bits, bits);
     }
 
-    if (target == TARGET_LINUX_X64) {
+    if (target_is_posix(target)) {
         bprintf(b,
             "\ndefine internal void @sb_rt_write(ptr %%buf, i32 %%len) #2 {\n"
             "entry:\n"
@@ -1696,7 +1706,7 @@ static LlvmVal llvm_gen_expr(LlvmGen *g, Node *n) {
         }
         if (n->builtin == B_EXIT) {
             LlvmVal av = llvm_gen_expr(g, n->list.items[0]);
-            if (g->target == TARGET_LINUX_X64) {
+            if (target_is_posix(g->target)) {
                 bprintf(&g->out, "  call void @_exit(i32 %s)\n", av.op);
             } else {
                 bprintf(&g->out, "  call void @ExitProcess(i32 %s)\n", av.op);
@@ -2412,7 +2422,7 @@ static void generate_llvm_ir_unit(Program *prog, NodeVec all_decls, bool release
         const char *dll_sym = llvm_intern_str(&g, d->dll_name, (int)strlen(d->dll_name));
         const char *fn_sym  = llvm_intern_str(&g, d->name, (int)strlen(d->name));
         const char *ext_ptr = llvm_mangled(&g, "@sb_ext_", d->name);
-        if (target == TARGET_LINUX_X64) {
+        if (target_is_posix(target)) {
             bprintf(&g.mod_fns,
                 "  %%hdll_%d = call ptr @dlopen(ptr %s, i32 1)\n"
                 "  %%fp_%d = call ptr @dlsym(ptr %%hdll_%d, ptr %s)\n"
@@ -2497,12 +2507,20 @@ bool compile_opt_backend(Program *prog, NodeVec all_decls, const char *exe_path,
     free(ll_src.data);
 
     const char *clang = find_llvm_clang();
+#ifdef __APPLE__
+    const char *opt_flags = release ? "-O3" : "-O1";
+#else
     const char *opt_flags = release ? "-O3 -march=native" : "-O1";
+#endif
     char cmd[4096];
 #ifdef _WIN32
     // In cmd.exe, wrap the entire command in outer quotes when executable path contains spaces/quotes.
     snprintf(cmd, sizeof(cmd),
              "\"\"%s\" %s -Wno-override-module \"%s\" -o \"%s\" -lkernel32\"",
+             clang, opt_flags, tmp_ll, exe_path);
+#elif defined(__APPLE__)
+    snprintf(cmd, sizeof(cmd),
+             "\"%s\" %s -Wno-override-module \"%s\" -o \"%s\"",
              clang, opt_flags, tmp_ll, exe_path);
 #else
     snprintf(cmd, sizeof(cmd),

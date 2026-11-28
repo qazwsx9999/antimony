@@ -96,3 +96,48 @@ jobs:
           ./sbc build examples/demo.sb --target windows-x64 -o /tmp/demo_win64.exe
           head -c 2 /tmp/demo_win64.exe | grep -q "MZ"
           rm -f /tmp/demo_win64.exe
+
+  build-and-test-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build sbc on macOS arm64 (warnings as errors)
+        run: make CC=clang CFLAGS="-std=c11 -O2 -Wall -Wextra -Werror"
+
+      - name: Verify CLI version, formatting, and all 25 std/ modules type-check on macOS
+        run: |
+          ./sbc --version
+          ./sbc fmt --check tests/stdlib_test.sb tests/linux_test.sb std/pal/*.sb
+          for mod in std/*.sb; do
+            ./sbc check --lib "$mod"
+          done
+
+      - name: Run full 25-module cross-platform stdlib tests on macOS arm64 (debug & -O3 release)
+        run: |
+          ./sbc test tests/linux_test.sb
+          ./sbc test tests/linux_test.sb --release
+
+      - name: Run CLI & multithreaded HTTP server examples natively on macOS arm64
+        run: |
+          ./sbc run examples/sbwc.sb
+          ./sbc run examples/sbhttpd.sb
+
+      - name: Run built-in Language Server (sbc lsp) integration tests on macOS arm64
+        run: |
+          node tests/test_lsp.js ./sbc
+
+      - name: Verify sb.toml project workflow & sbc doc on macOS arm64
+        run: |
+          rm -rf /tmp/sb_proj_mac /tmp/sb_docs_mac
+          ./sbc init /tmp/sb_proj_mac
+          (cd /tmp/sb_proj_mac && "$GITHUB_WORKSPACE/sbc" check && "$GITHUB_WORKSPACE/sbc" fmt --check && "$GITHUB_WORKSPACE/sbc" run && "$GITHUB_WORKSPACE/sbc" test && "$GITHUB_WORKSPACE/sbc" doc)
+          ./sbc doc std -o /tmp/sb_docs_mac --title "Antimony Standard Library"
+          test -f /tmp/sb_docs_mac/index.html && test -f /tmp/sb_docs_mac/http.html
+          rm -rf /tmp/sb_proj_mac /tmp/sb_docs_mac
+
+      - name: Cross-compile Windows PE32+ .exe directly from macOS
+        run: |
+          ./sbc build examples/demo.sb --target windows-x64 -o /tmp/demo_win64.exe
+          head -c 2 /tmp/demo_win64.exe | grep -q "MZ"
+          rm -f /tmp/demo_win64.exe

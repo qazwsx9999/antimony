@@ -73,11 +73,11 @@ pub fn (m: *Mutex) try_lock(): bool {
 }
 
 // -----------------------------------------------------------------------------
-// Reader-Writer Lock (`RwLock` — Win32 SRWLOCK / Linux pthread_rwlock_t)
+// Reader-Writer Lock (`RwLock` — Win32 SRWLOCK / Linux & macOS pthread_rwlock_t)
 // -----------------------------------------------------------------------------
 
 pub struct RwLock {
-    storage[8]: usize
+    storage[32]: usize
 }
 
 pub fn (rw: *RwLock) init() {
