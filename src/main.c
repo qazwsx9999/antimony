@@ -1,10 +1,11 @@
 // main.c - CLI driver for the Antimony compiler (sbc).
 //
 // Usage:
-//   sbc [build] <file.sb> [-o <out>] [--target windows-x64|linux-x64] [--release] [--llvm | -O3] [--emit-llvm] [--run]
-//   sbc run <file.sb> [--release] [--llvm | -O3]
-//   sbc test <file.sb> [--filter <pat> | -f <pat>] [--release] [--llvm | -O3]
-//   sbc check [--lib] [--target windows-x64|linux-x64] <file.sb>
+//   sbc init [project-name]
+//   sbc [build] [<file.sb>] [-o <out>] [--target windows-x64|linux-x64] [--release] [--llvm | -O3] [--emit-llvm] [--run]
+//   sbc run [<file.sb>] [--release] [--llvm | -O3]
+//   sbc test [<file.sb> | <dir>] [--filter <pat> | -f <pat>] [--release] [--llvm | -O3]
+//   sbc check [--lib] [--target windows-x64|linux-x64] [<file.sb>]
 //   sbc fmt [-w | --write] [--check] [--stdin | <file.sb>...]
 //   sbc lsp
 //   sbc --version
@@ -128,6 +129,12 @@ static bool write_entire_file(const char *path, const char *data, size_t len) {
 
 static VEC(const char *) g_loaded_files;
 static TargetOs g_load_target = TARGET_WINDOWS_X64;
+static SbProject g_active_proj;
+
+static void set_active_project_from(const char *path_or_dir) {
+    sb_project_free(&g_active_proj);
+    sb_project_discover(path_or_dir, &g_active_proj);
+}
 
 static bool is_already_loaded(const char *canon) {
     for (int i = 0; i < g_loaded_files.len; i++) {
@@ -191,12 +198,51 @@ static char *try_open_module(const char *prefix, const char *raw_path, char *out
     return NULL;
 }
 
+static char *try_open_in_project(const char *raw_path, char *out_path, size_t out_cap) {
+    if (!g_active_proj.found || !raw_path || !raw_path[0]) return NULL;
+    char prefix[1040];
+
+    // 1. Named package dependencies from `[dependencies]`: e.g. `import "mylib/math.sb"`.
+    for (int i = 0; i < g_active_proj.deps.len; i++) {
+        const SbDep *dep = &g_active_proj.deps.items[i];
+        size_t dlen = strlen(dep->name);
+        if (strncmp(raw_path, dep->name, dlen) == 0 && (raw_path[dlen] == '/' || raw_path[dlen] == '\\')) {
+            snprintf(prefix, sizeof(prefix), "%s/", dep->dir);
+            char *src = try_open_module(prefix, raw_path + dlen + 1, out_path, out_cap);
+            if (src) return src;
+        } else if (strcmp(raw_path, dep->name) == 0 ||
+                   (strncmp(raw_path, dep->name, dlen) == 0 && sb_stricmp(raw_path + dlen, ".sb") == 0)) {
+            char entry_name[256];
+            snprintf(prefix, sizeof(prefix), "%s/", dep->dir);
+            snprintf(entry_name, sizeof(entry_name), "%s.sb", dep->name);
+            char *src = try_open_module(prefix, entry_name, out_path, out_cap);
+            if (src) return src;
+            src = try_open_module(prefix, "lib.sb", out_path, out_cap);
+            if (src) return src;
+        }
+    }
+
+    // 2. Include directories from `[paths] include = [...]`.
+    for (int i = 0; i < g_active_proj.include_dirs.len; i++) {
+        snprintf(prefix, sizeof(prefix), "%s/", g_active_proj.include_dirs.items[i]);
+        char *src = try_open_module(prefix, raw_path, out_path, out_cap);
+        if (src) return src;
+    }
+
+    // 3. Project root directory (`sb.toml` directory).
+    snprintf(prefix, sizeof(prefix), "%s/", g_active_proj.root_dir);
+    return try_open_module(prefix, raw_path, out_path, out_cap);
+}
+
 static void load_module_recursive(const char *raw_path, const char *base_dir,
                                   bool is_import, Pos import_pos, NodeVec *all_decls) {
     char candidate[1024];
     bool is_abs = (raw_path[0] == '/' || raw_path[0] == '\\' ||
                    (raw_path[0] && raw_path[1] == ':'));
     char *src = try_open_module(is_abs ? "" : base_dir, raw_path, candidate, sizeof(candidate));
+    if (!src && is_import && !is_abs) {
+        src = try_open_in_project(raw_path, candidate, sizeof(candidate));
+    }
     if (!src && is_import && !is_abs) {
         char exe_path[1024], exe_dir[1024];
 #ifdef _WIN32
@@ -268,9 +314,13 @@ static void load_module_recursive(const char *raw_path, const char *base_dir,
 bool resolve_import_path_for_lsp(const char *raw_path, const char *base_dir, TargetOs target,
                                  char *out_buf, size_t out_cap) {
     g_load_target = target;
+    set_active_project_from(base_dir);
     bool is_abs = (raw_path[0] == '/' || raw_path[0] == '\\' ||
                    (raw_path[0] && raw_path[1] == ':'));
     char *src = try_open_module(is_abs ? "" : base_dir, raw_path, out_buf, out_cap);
+    if (!src && !is_abs) {
+        src = try_open_in_project(raw_path, out_buf, out_cap);
+    }
     if (!src && !is_abs) {
         char exe_path[1024], exe_dir[1024];
 #ifdef _WIN32
@@ -295,6 +345,7 @@ bool resolve_import_path_for_lsp(const char *raw_path, const char *base_dir, Tar
 void load_module_for_lsp(const char *path, const char *override_src, NodeVec *all_decls, TargetOs target) {
     g_loaded_files.len = 0;
     g_load_target = target;
+    set_active_project_from(path);
 
 #ifdef _WIN32
     char full_buf[1024];
@@ -373,10 +424,11 @@ static void usage(int exit_code) {
         "Antimony compiler (sbc %s) — Dual-Backend (Native x64 & Optimizing/LLVM)\n"
         "\n"
         "Usage:\n"
-        "  sbc [build] <file.sb> [-o <out>] [--target windows-x64|linux-x64] [--release] [--llvm | -O3] [--emit-llvm] [--run]\n"
-        "  sbc run <file.sb> [--release] [--llvm | -O3]\n"
-        "  sbc test <file.sb> [--filter <pat> | -f <pat>] [--release] [--llvm | -O3]\n"
-        "  sbc check [--lib] [--target windows-x64|linux-x64] <file.sb>\n"
+        "  sbc init [project-name]\n"
+        "  sbc [build] [<file.sb>] [-o <out>] [--target windows-x64|linux-x64] [--release] [--llvm | -O3] [--emit-llvm] [--run]\n"
+        "  sbc run [<file.sb>] [--release] [--llvm | -O3]\n"
+        "  sbc test [<file.sb> | <dir>] [--filter <pat> | -f <pat>] [--release] [--llvm | -O3]\n"
+        "  sbc check [--lib] [--target windows-x64|linux-x64] [<file.sb>]\n"
         "  sbc fmt [-w | --write] [--check] [--stdin | <file.sb>...]\n"
         "  sbc lsp\n"
         "  sbc --version | --help\n",
@@ -437,7 +489,18 @@ static int run_fmt_cmd(int argc, char **argv) {
     }
 
     if (files.len == 0) {
-        usage(1);
+        set_active_project_from(NULL);
+        if (!g_active_proj.found) usage(1);
+        StrVec discovered = {0};
+        sb_collect_sb_files(g_active_proj.root_dir, false, &discovered);
+        for (int i = 0; i < discovered.len; i++) {
+            vec_push(files, discovered.items[i]);
+        }
+        free(discovered.items);
+        if (files.len == 0) {
+            free(files.items);
+            return 0;
+        }
     }
 
     int unformatted = 0;
@@ -489,7 +552,13 @@ static int run_check_cmd(int argc, char **argv) {
             usage(1);
         }
     }
-    if (!input) usage(1);
+    if (!input) {
+        set_active_project_from(NULL);
+        if (!g_active_proj.found) usage(1);
+        input = g_active_proj.entry;
+    } else {
+        set_active_project_from(input);
+    }
 
     g_load_target = target;
     NodeVec decls = {0};
@@ -499,51 +568,55 @@ static int run_check_cmd(int argc, char **argv) {
     return 0;
 }
 
-static int run_test_cmd(int argc, char **argv) {
-    const char *input = NULL;
-    const char *filter = NULL;
-    bool release = false;
-    bool use_llvm = false;
-    TargetOs target = default_host_target();
-
-    for (int i = 2; i < argc; i++) {
-        if (strcmp(argv[i], "--filter") == 0 || strcmp(argv[i], "-f") == 0) {
-            if (++i >= argc) usage(1);
-            filter = argv[i];
-        } else if (strcmp(argv[i], "--release") == 0 || strcmp(argv[i], "-O") == 0 || strcmp(argv[i], "-O2") == 0) {
-            release = true;
-        } else if (strcmp(argv[i], "--llvm") == 0 || strcmp(argv[i], "-O3") == 0 || strcmp(argv[i], "--opt") == 0) {
-            use_llvm = true;
-            release = true;
-        } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-            usage(0);
-        } else if (argv[i][0] == '-') {
-            die("unknown option '%s' for 'sbc test'", argv[i]);
-        } else if (!input) {
-            input = argv[i];
-        } else {
-            usage(1);
-        }
-    }
-    if (!input) usage(1);
-    if (target == TARGET_LINUX_X64) use_llvm = true;
-
+static int run_single_test_file(const char *input, const char *filter,
+                                bool release, bool use_llvm, TargetOs target,
+                                bool catch_compile_errors, int *out_test_count) {
+    if (out_test_count) *out_test_count = 0;
     double t0 = now_ms();
 
+    g_loaded_files.len = 0;
+    reset_source_files();
     g_load_target = target;
+    set_active_project_from(input);
+
     NodeVec decls = {0};
     Pos root_pos = {1, 1, 0};
-    load_module_recursive(input, "", false, root_pos, &decls);
     const int root_file_id = 0;
-
     StrVec tests = {0};
+    Buf harness = {0};
+    Program prog = {0};
+
+    SbErrorCapture cap = {0};
+    jmp_buf env;
+    if (catch_compile_errors) {
+        sb_error_begin(&env, &cap);
+        if (setjmp(env) != 0) {
+            sb_error_end();
+            fprintf(stderr, "%s:%d:%d: error: %s\n",
+                    cap.filename[0] ? cap.filename : input,
+                    cap.pos.line, cap.pos.col, cap.message);
+            free(tests.items);
+            free(harness.data);
+            free(decls.items);
+            return 1;
+        }
+    }
+
+    load_module_recursive(input, "", false, root_pos, &decls);
+
+    int renamed_mains = 0;
     for (int i = 0; i < decls.len; i++) {
         Node *d = decls.items[i];
-        if (d->kind != N_FN || d->is_extern || d->name2 || d->pos.file_id != root_file_id) {
+        if (d->kind != N_FN || d->is_extern || d->name2) {
             continue;
         }
         if (strcmp(d->name, "main") == 0) {
-            d->name = intern("__sb_test_user_main", 19);
+            char mname[48];
+            int mn = snprintf(mname, sizeof(mname), "__sb_test_user_main_%d", renamed_mains++);
+            d->name = intern(mname, mn);
+            continue;
+        }
+        if (d->pos.file_id != root_file_id) {
             continue;
         }
         if (strncmp(d->name, "test_", 5) == 0) {
@@ -557,14 +630,17 @@ static int run_test_cmd(int argc, char **argv) {
         }
     }
 
+    if (out_test_count) *out_test_count = tests.len;
+
     if (tests.len == 0) {
         (void)check_ex(decls, false);
+        if (catch_compile_errors) sb_error_end();
         printf("running 0 tests\n\ntest result: ok. 0 passed; 0 failed\n");
         free(tests.items);
+        free(decls.items);
         return 0;
     }
 
-    Buf harness = {0};
     char line[512];
     int n = snprintf(line, sizeof(line),
                      "fn main() {\n    print(\"running %d %s\")\n",
@@ -602,7 +678,8 @@ static int run_test_cmd(int argc, char **argv) {
     g_filename = saved_filename;
     g_source = saved_source;
 
-    Program prog = check(decls);
+    prog = check(decls);
+    if (catch_compile_errors) sb_error_end();
 
     char tmp_exe[1024];
 #ifdef _WIN32
@@ -621,6 +698,11 @@ static int run_test_cmd(int argc, char **argv) {
         if (!compile_opt_backend(&prog, decls, tmp_exe, release, target)) {
             free(tests.items);
             free(harness.data);
+            free(decls.items);
+            if (catch_compile_errors) {
+                fprintf(stderr, "error: optimizing backend failed for test harness '%s'\n", input);
+                return 1;
+            }
             die("optimizing backend failed for test harness '%s'", input);
         }
     } else {
@@ -646,7 +728,82 @@ static int run_test_cmd(int argc, char **argv) {
 
     free(tests.items);
     free(harness.data);
+    free(decls.items);
     return rc == 0 ? 0 : 1;
+}
+
+static int run_test_cmd(int argc, char **argv) {
+    const char *input = NULL;
+    const char *filter = NULL;
+    bool release = false;
+    bool use_llvm = false;
+    TargetOs target = default_host_target();
+
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--filter") == 0 || strcmp(argv[i], "-f") == 0) {
+            if (++i >= argc) usage(1);
+            filter = argv[i];
+        } else if (strcmp(argv[i], "--release") == 0 || strcmp(argv[i], "-O") == 0 || strcmp(argv[i], "-O2") == 0) {
+            release = true;
+        } else if (strcmp(argv[i], "--llvm") == 0 || strcmp(argv[i], "-O3") == 0 || strcmp(argv[i], "--opt") == 0) {
+            use_llvm = true;
+            release = true;
+        } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            usage(0);
+        } else if (argv[i][0] == '-') {
+            die("unknown option '%s' for 'sbc test'", argv[i]);
+        } else if (!input) {
+            input = argv[i];
+        } else {
+            usage(1);
+        }
+    }
+    if (target == TARGET_LINUX_X64) use_llvm = true;
+
+    // Single file mode: preserve exact output format
+    if (input && !sb_is_directory(input)) {
+        return run_single_test_file(input, filter, release, use_llvm, target, false, NULL);
+    }
+
+    // Multi-file discovery mode (`sbc test <dir>` or `sbc test` inside a project with `sb.toml`)
+    StrVec test_files = {0};
+    if (input) {
+        sb_collect_sb_files(input, true, &test_files);
+    } else {
+        set_active_project_from(NULL);
+        if (!g_active_proj.found) {
+            die("no test file specified and no sb.toml found in current or parent directory");
+        }
+        sb_collect_sb_files(g_active_proj.test_dir, true, &test_files);
+        // Also discover co-located `*_test.sb` under `src/` if present.
+        char src_dir[1040];
+        snprintf(src_dir, sizeof(src_dir), "%s/src", g_active_proj.root_dir);
+        sb_collect_sb_files(src_dir, true, &test_files);
+    }
+
+    if (test_files.len == 0) {
+        printf("running 0 test files\n\nsummary: 0 test files passed, 0 failed (0 tests)\n");
+        free(test_files.items);
+        return 0;
+    }
+
+    int passed_files = 0;
+    int failed_files = 0;
+    int total_tests = 0;
+    for (int i = 0; i < test_files.len; i++) {
+        printf("=== %s ===\n", test_files.items[i]);
+        fflush(stdout);
+        int cnt = 0;
+        int rc = run_single_test_file(test_files.items[i], filter, release, use_llvm, target, true, &cnt);
+        total_tests += cnt;
+        if (rc == 0) passed_files++;
+        else failed_files++;
+    }
+    printf("\nsummary: %d test %s passed, %d failed (%d %s)\n",
+           passed_files, passed_files == 1 ? "file" : "files",
+           failed_files, total_tests, total_tests == 1 ? "test" : "tests");
+    free(test_files.items);
+    return failed_files == 0 ? 0 : 1;
 }
 
 int main(int argc, char **argv) {
@@ -658,6 +815,9 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "help") == 0) {
         usage(0);
+    }
+    if (strcmp(argv[1], "init") == 0) {
+        return run_init_cmd(argc, argv);
     }
     if (strcmp(argv[1], "fmt") == 0) {
         return run_fmt_cmd(argc, argv);
@@ -714,7 +874,37 @@ int main(int argc, char **argv) {
             usage(1);
         }
     }
-    if (!input) usage(1);
+    char proj_out_buf[1056];
+    if (!input) {
+        set_active_project_from(NULL);
+        if (!g_active_proj.found) usage(1);
+        input = g_active_proj.entry;
+        if (!output && !emit_ir) {
+            if (g_active_proj.out[0]) {
+                if (target == TARGET_WINDOWS_X64) {
+                    size_t olen = strlen(g_active_proj.out);
+                    if (olen < 4 || sb_stricmp(g_active_proj.out + olen - 4, ".exe") != 0) {
+                        snprintf(proj_out_buf, sizeof(proj_out_buf), "%s.exe", g_active_proj.out);
+                    } else {
+                        snprintf(proj_out_buf, sizeof(proj_out_buf), "%s", g_active_proj.out);
+                    }
+                } else {
+                    snprintf(proj_out_buf, sizeof(proj_out_buf), "%s", g_active_proj.out);
+                }
+                output = proj_out_buf;
+            } else {
+                snprintf(proj_out_buf, sizeof(proj_out_buf), "%s/%s%s",
+                         g_active_proj.root_dir, g_active_proj.name,
+                         target == TARGET_WINDOWS_X64 ? ".exe" : "");
+                output = proj_out_buf;
+            }
+            char out_dir[1024];
+            extract_dir(output, out_dir, sizeof(out_dir));
+            if (out_dir[0]) sb_mkdir_p(out_dir);
+        }
+    } else {
+        set_active_project_from(input);
+    }
     if (!output) output = default_output_path(input, target, emit_ir);
     if (target == TARGET_LINUX_X64 && !emit_ir) {
         use_llvm = true;

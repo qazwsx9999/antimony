@@ -447,6 +447,32 @@ bool emit_llvm_ir(Program *prog, NodeVec all_decls, const char *ll_path, bool re
 bool compile_opt_backend(Program *prog, NodeVec all_decls, const char *exe_path, bool release, TargetOs target);
 char *fmt_source(const char *filename, const char *src);
 
+// Project manifest (sb.toml) & scaffolding (project.c)
+typedef struct {
+    char *name;
+    char *dir;
+} SbDep;
+
+typedef struct {
+    bool found;
+    char root_dir[1024];
+    char manifest_path[1024];
+    char name[128];
+    char version[64];
+    char entry[1024];
+    char out[1024];
+    char test_dir[1024];
+    VEC(char *) include_dirs;
+    VEC(SbDep) deps;
+} SbProject;
+
+bool sb_project_discover(const char *start_path_or_dir, SbProject *out);
+void sb_project_free(SbProject *proj);
+bool sb_is_directory(const char *path);
+bool sb_mkdir_p(const char *path);
+void sb_collect_sb_files(const char *dir, bool only_tests, StrVec *out_paths);
+int run_init_cmd(int argc, char **argv);
+
 // Language Server (lsp.c) & module loading hooks (main.c)
 void load_module_for_lsp(const char *path, const char *override_src, NodeVec *all_decls, TargetOs target);
 bool resolve_import_path_for_lsp(const char *raw_path, const char *base_dir, TargetOs target, char *out_buf, size_t out_cap);

@@ -90,10 +90,11 @@ fn main() {
 ## Usage
 
 ```
-sbc [build] <file.sb> [-o <out>] [--target windows-x64|linux-x64] [--release] [--llvm | -O3] [--emit-llvm] [--run]
-sbc run <file.sb> [--release] [--llvm | -O3]
-sbc test <file.sb> [--filter <pat> | -f <pat>] [--release] [--llvm | -O3]
-sbc check [--lib] [--target windows-x64|linux-x64] <file.sb>
+sbc init [project-name]
+sbc [build] [<file.sb>] [-o <out>] [--target windows-x64|linux-x64] [--release] [--llvm | -O3] [--emit-llvm] [--run]
+sbc run [<file.sb>] [--release] [--llvm | -O3]
+sbc test [<file.sb> | <dir>] [--filter <pat> | -f <pat>] [--release] [--llvm | -O3]
+sbc check [--lib] [--target windows-x64|linux-x64] [<file.sb>]
 sbc fmt [-w | --write] [--check] [--stdin | <file.sb>...]
 sbc lsp
 sbc --version | --help
@@ -101,12 +102,13 @@ sbc --version | --help
 
 | Command / Option | Effect |
 |---|---|
-| `sbc [build] <file.sb>` | Debug build (native PE32+ on Windows; LLVM ELF on Linux): overflow, narrowing, null, and bounds checks enabled. |
+| `sbc init [name]` | Scaffold a new project with `sb.toml`, `src/main.sb`, `tests/main_test.sb`, and `.gitignore`. |
+| `sbc [build] [<file.sb>]` | Debug build (native PE32+ on Windows; LLVM ELF on Linux). Omit `<file.sb>` inside a `sb.toml` project to build its configured entry point. |
 | `--target <os>` | Select target platform: `windows-x64` or `linux-x64` (supports cross-compiling Windows PE32+ `.exe` directly from Linux, or emitting Linux LLVM IR from Windows). |
-| `sbc run <file.sb>` | Compile and execute immediately (equivalent to `--run` / `-r`). |
-| `sbc test <file.sb>` | Discover and run all `fn test_*()` unit tests in a file (supports `--filter`, `--release`, `--llvm`). |
-| `sbc check [--lib] [--target windows-x64|linux-x64] <file.sb>` | Fast type-check only (no codegen, no output file). Pass `--lib` for library modules without `fn main()`. |
-| `sbc fmt <file.sb>...` | Canonical 4-space source formatter (lossless, comment-preserving). Use `-w` to format in place, `--check` for CI, or `--stdin` for editors. |
+| `sbc run [<file.sb>]` | Compile and execute immediately (uses `sb.toml` when `<file.sb>` is omitted). |
+| `sbc test [<file.sb> \| <dir>]` | Discover and run `fn test_*()` unit tests in a file, directory, or entire `sb.toml` project (`*_test.sb`), with `--filter`, `--release`, and `--llvm`. |
+| `sbc check [--lib] [--target windows-x64\|linux-x64] [<file.sb>]` | Fast type-check only (no codegen, no output file). Pass `--lib` for library modules without `fn main()`. |
+| `sbc fmt [<file.sb>...]` | Canonical 4-space source formatter (lossless, comment-preserving). Use `-w` to format in place, `--check` for CI, `--stdin` for editors, or omit paths in a `sb.toml` project. |
 | `sbc lsp` | Built-in Language Server (LSP 3.17 / JSON-RPC 2.0 over stdio): live diagnostics, Go to Definition across `std/`, Hover, Outline, Completion, and Formatting. |
 | `--release` | Release build: arithmetic wraps; bounds checks, division by zero, and `MIN / -1` still trap. |
 | `--llvm`, `-O3` | Compile through LLVM (`clang -O3 -march=native`); implies `--release`. |

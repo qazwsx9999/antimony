@@ -15,7 +15,7 @@ jobs:
       - name: Build sbc (MinGW-w64 GCC, warnings as errors)
         shell: cmd
         run: |
-          gcc -std=c11 -O2 -Wall -Wextra -Werror src\util.c src\lexer.c src\parser.c src\check.c src\x64.c src\codegen.c src\pe.c src\llvm_c.c src\fmt.c src\lsp.c src\main.c -o sbc.exe
+          gcc -std=c11 -O2 -Wall -Wextra -Werror src\util.c src\lexer.c src\parser.c src\check.c src\x64.c src\codegen.c src\pe.c src\llvm_c.c src\fmt.c src\lsp.c src\project.c src\main.c -o sbc.exe
 
       - name: Verify CLI version and formatting
         shell: pwsh
@@ -75,6 +75,13 @@ jobs:
       - name: Run built-in Language Server (sbc lsp) integration tests on Linux x64
         run: |
           node tests/test_lsp.js ./sbc
+
+      - name: Verify sb.toml project workflow (sbc init / run / test / fmt) on Linux x64
+        run: |
+          rm -rf /tmp/sb_proj_ci
+          ./sbc init /tmp/sb_proj_ci
+          (cd /tmp/sb_proj_ci && "$GITHUB_WORKSPACE/sbc" check && "$GITHUB_WORKSPACE/sbc" fmt --check && "$GITHUB_WORKSPACE/sbc" run && "$GITHUB_WORKSPACE/sbc" test)
+          rm -rf /tmp/sb_proj_ci
 
       - name: Run Linux ELF shared-library FFI test (libm.so.6 & libc.so.6)
         run: |

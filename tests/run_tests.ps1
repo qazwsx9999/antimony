@@ -3935,6 +3935,119 @@ if (Should-RunTest "phase35_sbc_lsp") {
     }
 }
 
+# 44. Phase 36: Project Manifest (`sb.toml`), `sbc init`, Package Dependencies & Multi-File `sbc test`
+if (Should-RunTest "phase36_project_and_multi_test") {
+    $ws = Join-Path $tmp "phase36_ws"
+    if (Test-Path $ws) { Remove-Item -Recurse -Force $ws }
+    New-Item -ItemType Directory -Force -Path $ws | Out-Null
+
+    # 1. Create a local library dependency `mylib`
+    $libSrc = Join-Path $ws "mylib\src"
+    New-Item -ItemType Directory -Force -Path $libSrc | Out-Null
+    Set-Content -Path (Join-Path $libSrc "calc.sb") -Value @'
+pub fn triple(x: i64): i64 {
+    return x * 3
+}
+'@ -Encoding UTF8
+
+    # 2. Scaffold a new project with `sbc init`
+    $appDir = Join-Path $ws "demo_app"
+    $initOut = (& $sbc init $appDir 2>&1) -join "`n"
+    if ($LASTEXITCODE -ne 0 -or !(Test-Path (Join-Path $appDir "sb.toml")) -or
+        !(Test-Path (Join-Path $appDir "src\main.sb")) -or !(Test-Path (Join-Path $appDir "tests\main_test.sb"))) {
+        throw "FAIL [phase36_project_and_multi_test]: sbc init failed:`n$initOut"
+    }
+
+    # 3. Verify default generated project builds, checks, formats, runs, and tests with NO file arguments
+    Push-Location $appDir
+    try {
+        $chk = (& $sbc check 2>&1) -join "`n"
+        if ($LASTEXITCODE -ne 0) { throw "FAIL [phase36]: sbc check failed:`n$chk" }
+
+        $fmt = (& $sbc fmt --check 2>&1) -join "`n"
+        if ($LASTEXITCODE -ne 0) { throw "FAIL [phase36]: sbc fmt --check failed:`n$fmt" }
+
+        $runOut = (& $sbc run 2>&1) -join "`n"
+        if ($LASTEXITCODE -ne 0 -or $runOut -notmatch 'Hello from demo_app! 2 \+ 3 = 5') {
+            throw "FAIL [phase36]: sbc run failed:`n$runOut"
+        }
+
+        $tstOut = (& $sbc test 2>&1) -join "`n"
+        if ($LASTEXITCODE -ne 0 -or $tstOut -notmatch 'summary: 1 test file passed, 0 failed \(1 test\)') {
+            throw "FAIL [phase36]: sbc test failed:`n$tstOut"
+        }
+
+        # 4. Wire `[dependencies]` (`mylib = { path = "../mylib/src" }`), custom `out`, and a 2nd test file
+        Set-Content -Path (Join-Path $appDir "sb.toml") -Value @'
+[package]
+name = "demo_app"
+version = "0.1.0"
+entry = "src/main.sb"
+out = "build/demo_app"
+test_dir = "tests"
+
+[paths]
+include = ["src"]
+
+[dependencies]
+mylib = { path = "../mylib/src" }
+'@ -Encoding UTF8
+
+        Set-Content -Path (Join-Path $appDir "src\main.sb") -Value @'
+import "mylib/calc.sb"
+
+pub fn add(a: i64, b: i64): i64 {
+    return a + b
+}
+
+fn main() {
+    print("triple_sum={}", triple(add(4, 5)))
+}
+'@ -Encoding UTF8
+
+        Set-Content -Path (Join-Path $appDir "tests\extra_test.sb") -Value @'
+import "mylib/calc.sb"
+import "std/testing.sb"
+
+fn test_triple_dep() {
+    assert_eq(triple(7), i64(21), "mylib triple")
+}
+'@ -Encoding UTF8
+
+        # Build from nested `src/` subdir to verify ancestor `sb.toml` discovery + custom `build/demo_app.exe`
+        Push-Location (Join-Path $appDir "src")
+        try {
+            $bOut = (& $sbc build 2>&1) -join "`n"
+            if ($LASTEXITCODE -ne 0 -or !(Test-Path (Join-Path $appDir "build\demo_app.exe"))) {
+                throw "FAIL [phase36]: ancestor sbc build failed:`n$bOut"
+            }
+            $exeOut = (& (Join-Path $appDir "build\demo_app.exe") 2>&1) -join "`n"
+            if ($LASTEXITCODE -ne 0 -or $exeOut.Trim() -ne "triple_sum=27") {
+                throw "FAIL [phase36]: built demo_app.exe output mismatch: '$exeOut'"
+            }
+        } finally {
+            Pop-Location
+        }
+
+        # Multi-file `sbc test` (no args) discovers both main_test.sb and extra_test.sb
+        $mtOut = (& $sbc test 2>&1) -join "`n"
+        if ($LASTEXITCODE -ne 0 -or $mtOut -notmatch 'summary: 2 test files passed, 0 failed \(2 tests\)') {
+            throw "FAIL [phase36]: multi-file sbc test failed:`n$mtOut"
+        }
+
+        # Directory-argument `sbc test tests`
+        $dtOut = (& $sbc test tests 2>&1) -join "`n"
+        if ($LASTEXITCODE -ne 0 -or $dtOut -notmatch 'summary: 2 test files passed, 0 failed \(2 tests\)') {
+            throw "FAIL [phase36]: sbc test tests failed:`n$dtOut"
+        }
+    } finally {
+        Pop-Location
+    }
+
+    $script:PassedCount++
+    Write-Host "PASS [project]       phase36_project_and_multi_test"
+}
+
 if ($script:SkippedCount -gt 0) {
     Write-Host "`nAll $($script:PassedCount) selected tests passed ($($script:SkippedCount) skipped)."
 } else {
