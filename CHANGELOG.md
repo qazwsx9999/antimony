@@ -4,6 +4,27 @@ All notable changes to **Antimony (`sbc`)** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-11-29
+
+Complete developer tooling suite built directly into `sbc` (zero external dependencies) for Windows x64 and Linux x64.
+
+### Built-in Language Server (`sbc lsp`) & VS Code v0.3.0
+- Added native LSP 3.17 (JSON-RPC 2.0 over binary stdio) server in `src/lsp.c` with recoverable `setjmp`/`longjmp` compiler error handling.
+- Provides live diagnostics, cross-file Go to Definition (including `std/` modules and `import` paths), Hover signatures/struct fields/enum variants, Document Outline Symbols, context-aware Completion (with `.`-triggered methods), and Document Formatting.
+- Upgraded VS Code extension (`editors/vscode/`) to **v0.3.0** with a zero-dependency built-in LSP client talking directly to `sbc lsp`.
+
+### Project Manifest (`sb.toml`), `sbc init` & Multi-File `sbc test`
+- Added `sb.toml` manifest support (`[package]`, `[paths]`, `[dependencies]`) with nearest-ancestor discovery across `build`, `run`, `check`, `test`, `fmt`, `doc`, and `sbc lsp`.
+- Added `sbc init [name]` project scaffolding (`sb.toml`, `src/main.sb`, `tests/main_test.sb`, `.gitignore`).
+- Added argument-free project commands (`sbc build`, `sbc run`, `sbc check`, `sbc fmt`, `sbc test`) and directory/project-wide `*_test.sb` discovery with aggregate pass/fail summaries.
+
+### Built-in Documentation Generator (`sbc doc`)
+- Added AST-backed API documentation generator (`src/doc.c`) extracting `pub` declarations, grouped struct/enum methods, and leading `//` doc comments.
+- Emits offline dark/light-aware HTML documentation sites with instant client-side symbol search (`--format html`) or GitHub-Flavored Markdown (`--format md`).
+
+### Verification
+- Expanded automated test suite (`tests/run_tests.ps1`) to **200 passing tests**, plus cross-platform Node.js LSP integration tests (`tests/test_lsp.js`) and Linux CI verification of `sbc lsp`, `sbc init`, `sb.toml`, and `sbc doc`.
+
 ## [1.1.0] - 2026-11-28
 
 Full dual-platform release with **100% parity across all 25 standard library modules** on both **Windows x64** and **Linux x64**.
