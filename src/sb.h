@@ -2,7 +2,7 @@
 #ifndef SB_H
 #define SB_H
 
-#define SB_VERSION "1.2.0"
+#define SB_VERSION "1.3.0"
 
 #include <setjmp.h>
 #include <stdarg.h>

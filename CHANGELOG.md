@@ -4,6 +4,18 @@ All notable changes to **Antimony (`sbc`)** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-11-29
+
+Full **3-OS parity** (**Windows x64**, **Linux x64**, and **macOS arm64 / x64**) across all 25 standard library modules and the complete built-in toolchain.
+
+### macOS arm64 & x64 Support
+- Added `macos-arm64` (`arm64-apple-darwin`) and `macos-x64` (`x86_64-apple-darwin`) Mach-O LLVM targets, `_macos.sb` PAL resolution, `_NSGetExecutablePath` self-path lookup, and Apple Clang linking.
+- Implemented all 10 Darwin PAL shims (`std/pal/*_macos.sb`) against `/usr/lib/libSystem.B.dylib`: heap/memory, math, `CLOCK_MONOTONIC` (6) timers, `arc4random_buf` CSPRNG, arm64-safe file I/O (`fchmod` + `__error`), 64-bit Darwin `dirent` filesystem iteration, `_NSGetArgc`/`_NSGetArgv` OS helpers, pthreads (with 256-byte `RwLock` storage for 200-byte Darwin `pthread_rwlock_t`), POSIX `fork`/`execv`/`pipe` processes, and BSD sockets (`sin_len`, `SO_NOSIGPIPE`, BSD `addrinfo` & `errno`).
+
+### CI, Releases & Verification
+- Added `phase38_macos_arm64_x64` (**201 passing tests**) cross-compiling `examples/sbhttpd.sb` (`arm64-apple-darwin`) and `examples/sbwc.sb` (`x86_64-apple-darwin`) to verified 64-bit Mach-O object files (`CF FA ED FE`).
+- Added native `build-and-test-macos` (`macos-latest` arm64) CI job and `release-macos-arm64` (`antimony-v1.3.0-macos-arm64.tar.gz` + `.sha256`) alongside Windows x64 and Linux x64 release archives.
+
 ## [1.2.0] - 2026-11-29
 
 Complete developer tooling suite built directly into `sbc` (zero external dependencies) for Windows x64 and Linux x64.
