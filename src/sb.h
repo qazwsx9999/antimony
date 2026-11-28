@@ -473,6 +473,9 @@ bool sb_mkdir_p(const char *path);
 void sb_collect_sb_files(const char *dir, bool only_tests, StrVec *out_paths);
 int run_init_cmd(int argc, char **argv);
 
+// Documentation generator (doc.c)
+int run_doc_cmd(int argc, char **argv);
+
 // Language Server (lsp.c) & module loading hooks (main.c)
 void load_module_for_lsp(const char *path, const char *override_src, NodeVec *all_decls, TargetOs target);
 bool resolve_import_path_for_lsp(const char *raw_path, const char *base_dir, TargetOs target, char *out_buf, size_t out_cap);

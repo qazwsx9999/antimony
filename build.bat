@@ -45,6 +45,7 @@ exit /b 1
     "%~dp0src\fmt.c" ^
     "%~dp0src\lsp.c" ^
     "%~dp0src\project.c" ^
+    "%~dp0src\doc.c" ^
     "%~dp0src\main.c" ^
     -o "%~dp0sbc.exe"
 exit /b %errorlevel%

@@ -7,6 +7,7 @@
 //   sbc test [<file.sb> | <dir>] [--filter <pat> | -f <pat>] [--release] [--llvm | -O3]
 //   sbc check [--lib] [--target windows-x64|linux-x64] [<file.sb>]
 //   sbc fmt [-w | --write] [--check] [--stdin | <file.sb>...]
+//   sbc doc [<file.sb> | <dir>] [-o <out-dir>] [--format html|md] [--title <title>] [--private]
 //   sbc lsp
 //   sbc --version
 #ifndef _WIN32
@@ -430,6 +431,7 @@ static void usage(int exit_code) {
         "  sbc test [<file.sb> | <dir>] [--filter <pat> | -f <pat>] [--release] [--llvm | -O3]\n"
         "  sbc check [--lib] [--target windows-x64|linux-x64] [<file.sb>]\n"
         "  sbc fmt [-w | --write] [--check] [--stdin | <file.sb>...]\n"
+        "  sbc doc [<file.sb> | <dir>] [-o <out-dir>] [--format html|md] [--title <title>] [--private]\n"
         "  sbc lsp\n"
         "  sbc --version | --help\n",
         SB_VERSION);
@@ -827,6 +829,9 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "test") == 0) {
         return run_test_cmd(argc, argv);
+    }
+    if (strcmp(argv[1], "doc") == 0) {
+        return run_doc_cmd(argc, argv);
     }
     if (strcmp(argv[1], "lsp") == 0) {
         return run_lsp_server();

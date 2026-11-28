@@ -4048,6 +4048,64 @@ fn test_triple_dep() {
     Write-Host "PASS [project]       phase36_project_and_multi_test"
 }
 
+# 45. Phase 37: Built-in Compiler Documentation Generator (`sbc doc`)
+if (Should-RunTest "phase37_sbc_doc") {
+    # 1. Single-file Markdown to stdout (`std/vec.sb`)
+    $vecMd = (& $sbc doc (Join-Path $root "std\vec.sb") --format md 2>&1) -join "`n"
+    if ($LASTEXITCODE -ne 0 -or
+        $vecMd -notmatch '# Module `vec`' -or
+        $vecMd -notmatch 'pub struct Vec\[T\]' -or
+        $vecMd -notmatch 'pub fn \(v: \*Vec\[T\]\) push\(val: T\)') {
+        throw "FAIL [phase37_sbc_doc]: single-file Markdown output invalid:`n$vecMd"
+    }
+
+    # 2. Full 25-module `std/` offline HTML site with search index
+    $htmlOut = Join-Path $tmp "phase37_html_docs"
+    if (Test-Path $htmlOut) { Remove-Item -Recurse -Force $htmlOut }
+    $genHtml = (& $sbc doc (Join-Path $root "std") -o $htmlOut --format html --title "Antimony Standard Library" 2>&1) -join "`n"
+    if ($LASTEXITCODE -ne 0 -or !(Test-Path (Join-Path $htmlOut "index.html"))) {
+        throw "FAIL [phase37_sbc_doc]: HTML std/ doc generation failed:`n$genHtml"
+    }
+    $htmlFiles = Get-ChildItem -Path $htmlOut -Filter "*.html"
+    if ($htmlFiles.Count -lt 26) {
+        throw "FAIL [phase37_sbc_doc]: expected 26 HTML files (index + 25 std modules), got $($htmlFiles.Count)"
+    }
+    $idxHtml = Get-Content -Path (Join-Path $htmlOut "index.html") -Raw
+    if ($idxHtml -notmatch 'Antimony Standard Library' -or $idxHtml -notmatch 'window\.SB_INDEX=' -or $idxHtml -notmatch 'json\.html') {
+        throw "FAIL [phase37_sbc_doc]: index.html missing expected title, search index, or module links"
+    }
+    $jsonHtml = Get-Content -Path (Join-Path $htmlOut "json.html") -Raw
+    if ($jsonHtml -notmatch 'JsonDoc' -or $jsonHtml -notmatch 'json_parse' -or $jsonHtml -match 'JSON_MAX_DEPTH') {
+        throw "FAIL [phase37_sbc_doc]: json.html missing public API or leaked private symbol JSON_MAX_DEPTH"
+    }
+
+    # 3. Multi-module Markdown directory output
+    $mdOut = Join-Path $tmp "phase37_md_docs"
+    if (Test-Path $mdOut) { Remove-Item -Recurse -Force $mdOut }
+    $genMd = (& $sbc doc (Join-Path $root "std") -o $mdOut --format md 2>&1) -join "`n"
+    if ($LASTEXITCODE -ne 0 -or !(Test-Path (Join-Path $mdOut "INDEX.md")) -or !(Test-Path (Join-Path $mdOut "http.md"))) {
+        throw "FAIL [phase37_sbc_doc]: Markdown directory output failed:`n$genMd"
+    }
+
+    # 4. Argument-free `sbc doc` inside a `sb.toml` project
+    $docProj = Join-Path $tmp "phase37_doc_proj"
+    if (Test-Path $docProj) { Remove-Item -Recurse -Force $docProj }
+    $null = & $sbc init $docProj 2>&1
+    Push-Location $docProj
+    try {
+        $pDoc = (& $sbc doc 2>&1) -join "`n"
+        if ($LASTEXITCODE -ne 0 -or !(Test-Path (Join-Path $docProj "docs_out\index.html")) -or
+            !(Test-Path (Join-Path $docProj "docs_out\main.html"))) {
+            throw "FAIL [phase37_sbc_doc]: argument-free sbc doc in project failed:`n$pDoc"
+        }
+    } finally {
+        Pop-Location
+    }
+
+    $script:PassedCount++
+    Write-Host "PASS [doc]           phase37_sbc_doc"
+}
+
 if ($script:SkippedCount -gt 0) {
     Write-Host "`nAll $($script:PassedCount) selected tests passed ($($script:SkippedCount) skipped)."
 } else {

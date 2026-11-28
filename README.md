@@ -96,6 +96,7 @@ sbc run [<file.sb>] [--release] [--llvm | -O3]
 sbc test [<file.sb> | <dir>] [--filter <pat> | -f <pat>] [--release] [--llvm | -O3]
 sbc check [--lib] [--target windows-x64|linux-x64] [<file.sb>]
 sbc fmt [-w | --write] [--check] [--stdin | <file.sb>...]
+sbc doc [<file.sb> | <dir>] [-o <out-dir>] [--format html|md] [--title <title>] [--private]
 sbc lsp
 sbc --version | --help
 ```
@@ -109,6 +110,7 @@ sbc --version | --help
 | `sbc test [<file.sb> \| <dir>]` | Discover and run `fn test_*()` unit tests in a file, directory, or entire `sb.toml` project (`*_test.sb`), with `--filter`, `--release`, and `--llvm`. |
 | `sbc check [--lib] [--target windows-x64\|linux-x64] [<file.sb>]` | Fast type-check only (no codegen, no output file). Pass `--lib` for library modules without `fn main()`. |
 | `sbc fmt [<file.sb>...]` | Canonical 4-space source formatter (lossless, comment-preserving). Use `-w` to format in place, `--check` for CI, `--stdin` for editors, or omit paths in a `sb.toml` project. |
+| `sbc doc [<file\|dir>]` | Generate offline HTML (with instant symbol search) or Markdown API docs directly from `pub` declarations and leading `//` comments (e.g. `sbc doc std -o docs/api`). |
 | `sbc lsp` | Built-in Language Server (LSP 3.17 / JSON-RPC 2.0 over stdio): live diagnostics, Go to Definition across `std/`, Hover, Outline, Completion, and Formatting. |
 | `--release` | Release build: arithmetic wraps; bounds checks, division by zero, and `MIN / -1` still trap. |
 | `--llvm`, `-O3` | Compile through LLVM (`clang -O3 -march=native`); implies `--release`. |
