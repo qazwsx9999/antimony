@@ -2,9 +2,9 @@
 //
 // Usage:
 //   sbc init [project-name]
-//   sbc [build] [<file.sb>] [-o <out>] [--target windows-x64|linux-x64|macos-arm64|macos-x64] [--release] [--llvm | -O3] [--emit-llvm] [--run]
-//   sbc run [<file.sb>] [--release] [--llvm | -O3]
-//   sbc test [<file.sb> | <dir>] [--filter <pat> | -f <pat>] [--release] [--llvm | -O3]
+//   sbc [build] [<file.sb>] [-o <out>] [--target windows-x64|linux-x64|macos-arm64|macos-x64] [--cpu <native|generic|arch>] [--release] [--llvm | -O3] [--emit-llvm] [--run]
+//   sbc run [<file.sb>] [--cpu <native|generic|arch>] [--release] [--llvm | -O3]
+//   sbc test [<file.sb> | <dir>] [--filter <pat> | -f <pat>] [--cpu <native|generic|arch>] [--release] [--llvm | -O3]
 //   sbc check [--lib] [--target windows-x64|linux-x64|macos-arm64|macos-x64] [<file.sb>]
 //   sbc fmt [-w | --write] [--check] [--stdin | <file.sb>...]
 //   sbc doc [<file.sb> | <dir>] [-o <out-dir>] [--format html|md] [--title <title>] [--private]
@@ -466,9 +466,9 @@ static void usage(int exit_code) {
         "\n"
         "Usage:\n"
         "  sbc init [project-name]\n"
-        "  sbc [build] [<file.sb>] [-o <out>] [--target windows-x64|linux-x64|macos-arm64|macos-x64] [--release] [--llvm | -O3] [--emit-llvm] [--run]\n"
-        "  sbc run [<file.sb>] [--release] [--llvm | -O3]\n"
-        "  sbc test [<file.sb> | <dir>] [--filter <pat> | -f <pat>] [--release] [--llvm | -O3]\n"
+        "  sbc [build] [<file.sb>] [-o <out>] [--target windows-x64|linux-x64|macos-arm64|macos-x64] [--cpu <native|generic|arch>] [--release] [--llvm | -O3] [--emit-llvm] [--run]\n"
+        "  sbc run [<file.sb>] [--cpu <native|generic|arch>] [--release] [--llvm | -O3]\n"
+        "  sbc test [<file.sb> | <dir>] [--filter <pat> | -f <pat>] [--cpu <native|generic|arch>] [--release] [--llvm | -O3]\n"
         "  sbc check [--lib] [--target windows-x64|linux-x64|macos-arm64|macos-x64] [<file.sb>]\n"
         "  sbc fmt [-w | --write] [--check] [--stdin | <file.sb>...]\n"
         "  sbc doc [<file.sb> | <dir>] [-o <out-dir>] [--format html|md] [--title <title>] [--private]\n"
@@ -611,7 +611,7 @@ static int run_check_cmd(int argc, char **argv) {
 }
 
 static int run_single_test_file(const char *input, const char *filter,
-                                bool release, bool use_llvm, TargetOs target,
+                                bool release, bool use_llvm, TargetOs target, const char *cpu,
                                 bool catch_compile_errors, int *out_test_count) {
     if (out_test_count) *out_test_count = 0;
     double t0 = now_ms();
@@ -737,7 +737,7 @@ static int run_single_test_file(const char *input, const char *filter,
 #endif
 
     if (use_llvm) {
-        if (!compile_opt_backend(&prog, decls, tmp_exe, release, target)) {
+        if (!compile_opt_backend(&prog, decls, tmp_exe, release, target, cpu)) {
             free(tests.items);
             free(harness.data);
             free(decls.items);
@@ -777,6 +777,7 @@ static int run_single_test_file(const char *input, const char *filter,
 static int run_test_cmd(int argc, char **argv) {
     const char *input = NULL;
     const char *filter = NULL;
+    const char *cpu = NULL;
     bool release = false;
     bool use_llvm = false;
     TargetOs target = default_host_target();
@@ -785,6 +786,9 @@ static int run_test_cmd(int argc, char **argv) {
         if (strcmp(argv[i], "--filter") == 0 || strcmp(argv[i], "-f") == 0) {
             if (++i >= argc) usage(1);
             filter = argv[i];
+        } else if (strcmp(argv[i], "--cpu") == 0) {
+            if (++i >= argc) usage(1);
+            cpu = argv[i];
         } else if (strcmp(argv[i], "--release") == 0 || strcmp(argv[i], "-O") == 0 || strcmp(argv[i], "-O2") == 0) {
             release = true;
         } else if (strcmp(argv[i], "--llvm") == 0 || strcmp(argv[i], "-O3") == 0 || strcmp(argv[i], "--opt") == 0) {
@@ -804,7 +808,7 @@ static int run_test_cmd(int argc, char **argv) {
 
     // Single file mode: preserve exact output format
     if (input && !sb_is_directory(input)) {
-        return run_single_test_file(input, filter, release, use_llvm, target, false, NULL);
+        return run_single_test_file(input, filter, release, use_llvm, target, cpu, false, NULL);
     }
 
     // Multi-file discovery mode (`sbc test <dir>` or `sbc test` inside a project with `sb.toml`)
@@ -836,7 +840,7 @@ static int run_test_cmd(int argc, char **argv) {
         printf("=== %s ===\n", test_files.items[i]);
         fflush(stdout);
         int cnt = 0;
-        int rc = run_single_test_file(test_files.items[i], filter, release, use_llvm, target, true, &cnt);
+        int rc = run_single_test_file(test_files.items[i], filter, release, use_llvm, target, cpu, true, &cnt);
         total_tests += cnt;
         if (rc == 0) passed_files++;
         else failed_files++;
@@ -879,6 +883,7 @@ int main(int argc, char **argv) {
 
     const char *input = NULL;
     const char *output = NULL;
+    const char *cpu = NULL;
     bool release = false;
     bool use_llvm = false;
     bool emit_ir = false;
@@ -900,6 +905,9 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--target") == 0) {
             if (++i >= argc) usage(1);
             target = parse_target_os(argv[i]);
+        } else if (strcmp(argv[i], "--cpu") == 0) {
+            if (++i >= argc) usage(1);
+            cpu = argv[i];
         } else if (strcmp(argv[i], "--release") == 0 || strcmp(argv[i], "-O") == 0 || strcmp(argv[i], "-O2") == 0) {
             release = true;
         } else if (strcmp(argv[i], "--llvm") == 0 || strcmp(argv[i], "-O3") == 0 || strcmp(argv[i], "--opt") == 0) {
@@ -968,7 +976,7 @@ int main(int argc, char **argv) {
             die("failed to write LLVM IR to '%s'", output);
         }
     } else if (use_llvm) {
-        if (!compile_opt_backend(&prog, decls, output, release, target)) {
+        if (!compile_opt_backend(&prog, decls, output, release, target, cpu)) {
             die("optimizing backend failed for '%s'", output);
         }
     } else {

@@ -352,7 +352,9 @@ void x_load_sib_sized(int dst, int base, int index, int scale, int size, bool is
 void x_load_sib_disp_sized(int dst, int base, int index, int scale, int32_t disp, int size, bool is_signed);
 void x_store(int base, int32_t disp, int src);         // mov [base+disp], src (64-bit)
 void x_store_sized(int base, int32_t disp, int src, int size);
+void x_store_imm_sized(int base, int32_t disp, int32_t imm, int size);
 void x_store_sib_disp_sized(int base, int index, int scale, int32_t disp, int src, int size);
+void x_store_sib_disp_imm_sized(int base, int index, int scale, int32_t disp, int32_t imm, int size);
 void x_store8(int base, int32_t disp, int src);        // mov byte [base+disp], src8
 void x_store8_imm(int base, int32_t disp, uint8_t imm);
 void x_load_rip(int dst, int sec, uint32_t off);
@@ -362,13 +364,19 @@ void x_lea_label(int dst, int label);
 void x_lea(int dst, int base, int32_t disp);
 void x_lea_sib(int dst, int base, int index, int scale);
 void x_lea_sib_disp(int dst, int base, int index, int scale, int32_t disp);
-void x_rep_stosb(void);
 void x_alu_rr(int alu, int w, int dst, int src);
 void x_alu_ri(int alu, int w, int dst, int32_t imm);
 void x_alu_rm(int alu, int w, int dst, int base, int32_t disp);   // dst = dst op [base+disp]
 void x_alu_rm_sib_disp(int alu, int w, int dst, int base, int index, int scale, int32_t disp);
+void x_alu_mr(int alu, int w, int base, int32_t disp, int src);   // [base+disp] op= src
+void x_alu_mr_sib_disp(int alu, int w, int base, int index, int scale, int32_t disp, int src);
+void x_alu_mi(int alu, int w, int base, int32_t disp, int32_t imm);
+void x_alu_mi_sib_disp(int alu, int w, int base, int index, int scale, int32_t disp, int32_t imm);
 void x_alu_mr_rip(int alu, int sec, uint32_t off, int src);       // [rip+x] op= src (64-bit)
+void x_cmp_m8_imm(int base, int32_t disp, uint8_t imm);
+void x_cmp_sib_imm8(int base, int index, int scale, int32_t disp, uint8_t imm);
 void x_test_rr(int w, int a, int b);
+void x_test_rip8(int sec, uint32_t off, uint8_t imm);
 void x_imul_rr(int w, int dst, int src);
 void x_imul_rri(int w, int dst, int src, int32_t imm);
 void x_f7(int ext, int w, int r);       // not=2 neg=3 mul=4 imul=5 div=6 idiv=7
@@ -384,7 +392,10 @@ void x_movzx16(int dst, int src);
 void x_setcc(int cc, int r);
 void x_cmovcc(int cc, int w, int dst, int src);
 void x_jmp(int label);
+void x_jmp_reg(int reg);
+int  x_label_pos(int label);
 void x_jcc(int cc, int label);
+void x_align_loop(int align);
 void x_call(int label);
 void x_call_reg(int reg);
 void x_call_import(int imp);
@@ -397,8 +408,13 @@ void x_ret(void);
 void x_leave(void);
 uint32_t x_sub_rsp_patchable(void);     // returns offset of imm32
 void x_rep_movsb(void);
+void x_rep_movsq(void);
 void x_rep_stosb(void);
-// SSE2 scalar double/float helpers
+void x_rep_stosq(void);
+void x_cpuid(void);
+void x_xgetbv(void);
+void x_store8_rip(int sec, uint32_t off, int src);
+// SSE2 scalar & 128-bit vector helpers
 void x_movq_xmm_gpr(int xmm, int gpr);
 void x_movq_gpr_xmm(int gpr, int xmm);
 void x_xorpd(int xmm_dst, int xmm_src);
@@ -418,6 +434,60 @@ void x_cvtsi2sd(int xmm_dst, int gpr_src);
 void x_cvttsd2si(int gpr_dst, int xmm_src);
 void x_sse_sd(uint8_t op, int xmm_dst, int xmm_src); // addsd=0x58 mulsd=0x59 subsd=0x5C divsd=0x5E
 void x_ucomisd(int xmm_a, int xmm_b);
+// SSE2 128-bit integer vector helpers (baseline x86-64)
+void x_movdqu_load(int xmm_dst, int base, int32_t disp);
+void x_movdqu_store(int base, int32_t disp, int xmm_src);
+void x_movdqu_rip(int xmm_dst, int sec, uint32_t off);
+void x_movdqa_rr(int xmm_dst, int xmm_src);
+void x_pxor(int xmm_dst, int xmm_src);
+void x_pand(int xmm_dst, int xmm_src);
+void x_pandn(int xmm_dst, int xmm_src);
+void x_por(int xmm_dst, int xmm_src);
+void x_paddq(int xmm_dst, int xmm_src);
+void x_psubq(int xmm_dst, int xmm_src);
+void x_psllq_imm(int xmm_dst, uint8_t imm);
+void x_psrlq_imm(int xmm_dst, uint8_t imm);
+void x_pminsw(int xmm_dst, int xmm_src);
+void x_pmaxsw(int xmm_dst, int xmm_src);
+void x_pcmpgtd(int xmm_dst, int xmm_src);
+void x_pcmpeqd(int xmm_dst, int xmm_src);
+void x_pshufd(int xmm_dst, int xmm_src, uint8_t imm);
+void x_punpcklqdq(int xmm_dst, int xmm_src);
+// SSE2 128-bit packed double helpers
+void x_addpd(int xmm_dst, int xmm_src);
+void x_subpd(int xmm_dst, int xmm_src);
+void x_mulpd(int xmm_dst, int xmm_src);
+void x_divpd(int xmm_dst, int xmm_src);
+void x_cmppd(int xmm_dst, int xmm_src, uint8_t pred);
+void x_movmskpd(int gpr_dst, int xmm_src);
+// AVX2 256-bit vector helpers (CPUID-guarded at runtime)
+void x_vzeroupper(void);
+void x_vmovapd_y(int dst, int src);
+void x_vpxor_y(int dst, int s1, int s2);
+void x_vpand_y(int dst, int s1, int s2);
+void x_vpandn_y(int dst, int s1, int s2);
+void x_vpor_y(int dst, int s1, int s2);
+void x_vpaddq_y(int dst, int s1, int s2);
+void x_vpsubq_y(int dst, int s1, int s2);
+void x_vpcmpeqd_y(int dst, int s1, int s2);
+void x_vaddpd_y(int dst, int s1, int s2);
+void x_vsubpd_y(int dst, int s1, int s2);
+void x_vmulpd_y(int dst, int s1, int s2);
+void x_vdivpd_y(int dst, int s1, int s2);
+void x_vcmppd_y(int dst, int s1, int s2, uint8_t pred);
+void x_vmovmskpd_y(int gpr_dst, int ymm_src);
+void x_vpaddq_ym(int dst, int s1, int base, int32_t disp);
+void x_vmovdqu_load_y(int dst, int base, int32_t disp);
+void x_vmovdqu_rip_y(int dst, int sec, uint32_t off);
+void x_vpbroadcastq_y(int dst, int xmm_src);
+void x_vpbroadcastq_rip_y(int dst, int sec, uint32_t off);
+void x_vpsllq_imm_y(int dst, int src, uint8_t imm);
+void x_vpsrlq_imm_y(int dst, int src, uint8_t imm);
+void x_vpminuw_y(int dst, int s1, int s2);
+void x_vpmaxuw_y(int dst, int s1, int s2);
+void x_vpcmpgtq_y(int dst, int s1, int s2);
+void x_vpblendvb_y(int dst, int s1, int s2, int mask);
+void x_vextracti128(int xmm_dst, int ymm_src, uint8_t imm);
 void x_resolve_labels(void);
 
 // ---------------------------------------------------------------------------
@@ -454,7 +524,7 @@ static inline bool target_is_macos(TargetOs t) {
 Image codegen(Program *prog, bool release);
 void write_pe(const char *path, Image *img);
 bool emit_llvm_ir(Program *prog, NodeVec all_decls, const char *ll_path, bool release, TargetOs target);
-bool compile_opt_backend(Program *prog, NodeVec all_decls, const char *exe_path, bool release, TargetOs target);
+bool compile_opt_backend(Program *prog, NodeVec all_decls, const char *exe_path, bool release, TargetOs target, const char *cpu);
 char *fmt_source(const char *filename, const char *src);
 
 // Project manifest (sb.toml) & scaffolding (project.c)

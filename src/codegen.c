@@ -11,6 +11,7 @@ typedef struct {
     Buf strings;
     Buf data;
     uint32_t stdout_off;      // .data: cached stdout HANDLE
+    uint32_t avx2_flag_off;   // .data: 1-byte runtime CPUID AVX2 flag (1 = AVX2+OSXSAVE)
 
     // Built-in runtime helper labels in .text.
     int rt_write;             // (rcx=ptr, rdx=len) -> writes to stdout
@@ -45,19 +46,52 @@ typedef struct {
     int num_range_loops;
     int free_callee_regs[7];  // unused callee-saved GPRs available for inlined params/locals / loop bounds
     int num_free_callee;
-    int free_xmm_regs[8];     // unused callee-saved XMMs available for inlined f64 params/locals
+    int free_xmm_regs[10];    // unused callee-saved XMMs available for inlined f64 params/locals
     int num_free_xmm;
     struct {
         uint64_t bits;
         uint32_t off;
     } fconst_cache[16];
     int fconst_cache_len;
+    struct {
+        uint64_t bits;
+        int xmm;
+    } hoisted_fconst[3];
+    int num_hoisted_fconst;
+    int xmm_eval_limit;       // max volatile XMM register usable for FP eval (default 5)
+    Symbol *no_ovf_inc_sym;   // signed i32 loop counter proven < i32 bound with single += 1
+    int loop_depth;
+    struct {
+        int label;
+        Node *ret_stmt;
+    } cold_ret_stubs[16];
+    int num_cold_ret_stubs;
+    int cold_stub_base;
+    struct {
+        uint8_t lut[256];
+        uint32_t off;
+    } u8_luts[64];
+    int num_u8_luts;
+    struct {
+        uint32_t rdata_off;
+        int target_label;
+        int base_label;
+    } *jtbl_fixups;
+    int num_jtbl_fixups;
+    int cap_jtbl_fixups;
 } CG;
 
 static uint32_t add_string(CG *cg, const char *s, int len) {
     uint32_t off = (uint32_t)cg->strings.len;
     buf_bytes(&cg->strings, s, (size_t)len);
     buf_u8(&cg->strings, 0);
+    return off;
+}
+
+static uint32_t add_rdata_bytes(CG *cg, const void *p, size_t n, size_t align) {
+    buf_align(&cg->strings, align);
+    uint32_t off = (uint32_t)cg->strings.len;
+    buf_bytes(&cg->strings, p, n);
     return off;
 }
 
@@ -74,6 +108,32 @@ static uint32_t add_f64_const(CG *cg, uint64_t bits) {
         cg->fconst_cache_len++;
     }
     return off;
+}
+
+static uint32_t add_u8_lut(CG *cg, const uint8_t lut[256]) {
+    for (int i = 0; i < cg->num_u8_luts; i++) {
+        if (memcmp(cg->u8_luts[i].lut, lut, 256) == 0) {
+            return cg->u8_luts[i].off;
+        }
+    }
+    uint32_t off = add_rdata_bytes(cg, lut, 256, 16);
+    if (cg->num_u8_luts < 64) {
+        memcpy(cg->u8_luts[cg->num_u8_luts].lut, lut, 256);
+        cg->u8_luts[cg->num_u8_luts].off = off;
+        cg->num_u8_luts++;
+    }
+    return off;
+}
+
+static void add_jtbl_fixup(CG *cg, uint32_t rdata_off, int target_label, int base_label) {
+    if (cg->num_jtbl_fixups >= cg->cap_jtbl_fixups) {
+        cg->cap_jtbl_fixups = cg->cap_jtbl_fixups ? cg->cap_jtbl_fixups * 2 : 64;
+        cg->jtbl_fixups = xrealloc(cg->jtbl_fixups, (size_t)cg->cap_jtbl_fixups * sizeof(*cg->jtbl_fixups));
+    }
+    cg->jtbl_fixups[cg->num_jtbl_fixups].rdata_off = rdata_off;
+    cg->jtbl_fixups[cg->num_jtbl_fixups].target_label = target_label;
+    cg->jtbl_fixups[cg->num_jtbl_fixups].base_label = base_label;
+    cg->num_jtbl_fixups++;
 }
 
 static int32_t slot_disp(int slot) {
@@ -155,13 +215,26 @@ static void check_and_normalize_sub64(CG *cg, Type *dst, bool src_signed, Pos po
 
 static uint64_t fval_bits(double v, Type *t);
 
+static uint64_t norm_const_i64(i128 v, Type *t) {
+    if (!t || (t->kind != TY_INT && t->kind != TY_ENUM)) return (uint64_t)(int64_t)v;
+    if (t->is_signed) {
+        if (t->size == 1) return (uint64_t)(int64_t)(int8_t)v;
+        if (t->size == 2) return (uint64_t)(int64_t)(int16_t)v;
+        if (t->size == 4) return (uint64_t)(int64_t)(int32_t)v;
+        return (uint64_t)(int64_t)v;
+    }
+    if (t->size == 1) return (uint64_t)(uint8_t)v;
+    if (t->size == 2) return (uint64_t)(uint16_t)v;
+    if (t->size == 4) return (uint64_t)(uint32_t)v;
+    return (uint64_t)v;
+}
+
 static void load_var(Symbol *s, int reg) {
     if (s->is_const_alias) {
         if (s->type->kind == TY_FLOAT) {
             x_mov_ri(reg, fval_bits(s->fval, s->type));
         } else {
-            x_mov_ri(reg, (uint64_t)(int64_t)s->cval);
-            normalize_reg(reg, s->type);
+            x_mov_ri(reg, norm_const_i64(s->cval, s->type));
         }
         return;
     }
@@ -301,8 +374,7 @@ static void gen_simple_into_reg(Node *n, int reg) {
         return;
     }
     if (n->is_const && (n->type->kind == TY_INT || n->type->kind == TY_ENUM || n->type == &ty_bool)) {
-        x_mov_ri(reg, (uint64_t)(int64_t)n->cval);
-        normalize_reg(reg, n->type);
+        x_mov_ri(reg, norm_const_i64(n->cval, n->type));
         return;
     }
     switch (n->kind) {
@@ -500,25 +572,43 @@ static bool is_direct_xmm_reg(Node *n) {
            !n->sym->is_const_alias && n->sym->xmm_reg >= 0 && n->type == &ty_f64;
 }
 
+static int find_hoisted_fconst(CG *cg, uint64_t bits) {
+    if (!cg) return -1;
+    for (int i = 0; i < cg->num_hoisted_fconst; i++) {
+        if (cg->hoisted_fconst[i].bits == bits) return cg->hoisted_fconst[i].xmm;
+    }
+    return -1;
+}
+
+static bool is_f64_two(Node *n) {
+    uint64_t bits = 0;
+    return is_direct_xmm_const(n, &bits) && bits == 0x4000000000000000ULL;
+}
+
 // Returns true if floating-point expression `n` can be evaluated directly in volatile
-// XMM registers `XMM[xmm .. 5]` without function calls or stack spills.
-static bool can_eval_xmm(Node *n, int xmm) {
-    if (!n || xmm > 5 || !n->type || n->type->kind != TY_FLOAT) return false;
+// XMM registers `XMM[xmm .. cg->xmm_eval_limit]` without function calls or stack spills.
+static bool can_eval_xmm(CG *cg, Node *n, int xmm) {
+    int lim = cg ? cg->xmm_eval_limit : 5;
+    if (!n || xmm > lim || !n->type || n->type->kind != TY_FLOAT) return false;
     if (is_simple_expr(n)) return true;
     if (n->kind == N_CONV && n->lhs->type->kind == TY_INT && n->lhs->type->is_signed &&
         is_simple_expr(n->lhs)) {
         return true;
     }
-    if (n->kind == N_UNARY && n->op == T_MINUS && can_eval_xmm(n->lhs, xmm) && xmm < 5) {
+    if (n->kind == N_UNARY && n->op == T_MINUS && can_eval_xmm(cg, n->lhs, xmm) && xmm < lim) {
         return true;
     }
     if (n->kind == N_BINARY &&
         (n->op == T_PLUS || n->op == T_MINUS || n->op == T_STAR || n->op == T_SLASH)) {
+        if (n->op == T_STAR && n->type == &ty_f64) {
+            if (is_f64_two(n->lhs)) return can_eval_xmm(cg, n->rhs, xmm);
+            if (is_f64_two(n->rhs)) return can_eval_xmm(cg, n->lhs, xmm);
+        }
         uint64_t dummy = 0;
         if (is_direct_xmm_reg(n->rhs) || is_direct_xmm_const(n->rhs, &dummy)) {
-            return can_eval_xmm(n->lhs, xmm);
+            return can_eval_xmm(cg, n->lhs, xmm);
         }
-        return xmm < 5 && can_eval_xmm(n->lhs, xmm) && can_eval_xmm(n->rhs, xmm + 1);
+        return xmm < lim && can_eval_xmm(cg, n->lhs, xmm) && can_eval_xmm(cg, n->rhs, xmm + 1);
     }
     return false;
 }
@@ -535,6 +625,10 @@ static bool can_eval_xmm_in_place(Node *n, int dst_xmm) {
     }
     if (n->kind == N_BINARY &&
         (n->op == T_PLUS || n->op == T_MINUS || n->op == T_STAR || n->op == T_SLASH)) {
+        if (n->op == T_STAR) {
+            if (is_f64_two(n->lhs)) return can_eval_xmm_in_place(n->rhs, dst_xmm);
+            if (is_f64_two(n->rhs)) return can_eval_xmm_in_place(n->lhs, dst_xmm);
+        }
         uint64_t dummy = 0;
         if (is_direct_xmm_reg(n->rhs) || is_direct_xmm_const(n->rhs, &dummy)) {
             return can_eval_xmm_in_place(n->lhs, dst_xmm);
@@ -547,7 +641,10 @@ static bool can_eval_xmm_in_place(Node *n, int dst_xmm) {
 static void gen_float_xmm(CG *cg, Node *n, int xmm) {
     uint64_t fbits = 0;
     if (is_direct_xmm_const(n, &fbits)) {
-        if (fbits == 0) {
+        int hx = find_hoisted_fconst(cg, fbits);
+        if (hx >= 0) {
+            x_movsd_rr(xmm, hx);
+        } else if (fbits == 0) {
             x_xorpd(xmm, xmm);
         } else {
             x_load_sd_rip(xmm, SEC_RDATA, add_f64_const(cg, fbits));
@@ -594,6 +691,19 @@ static void gen_float_xmm(CG *cg, Node *n, int xmm) {
         return;
     }
     if (n->kind == N_BINARY) {
+        // IEEE-754 exact strength reduction: `2.0 * x` / `x * 2.0` -> `x + x` (addsd).
+        if (n->op == T_STAR && n->type == &ty_f64) {
+            if (is_f64_two(n->lhs)) {
+                gen_float_xmm(cg, n->rhs, xmm);
+                x_sse_sd(0x58, xmm, xmm);
+                return;
+            }
+            if (is_f64_two(n->rhs)) {
+                gen_float_xmm(cg, n->lhs, xmm);
+                x_sse_sd(0x58, xmm, xmm);
+                return;
+            }
+        }
         gen_float_xmm(cg, n->lhs, xmm);
         uint8_t op = (n->op == T_PLUS)  ? 0x58
                    : (n->op == T_MINUS) ? 0x5C
@@ -601,7 +711,9 @@ static void gen_float_xmm(CG *cg, Node *n, int xmm) {
         if (is_direct_xmm_reg(n->rhs)) {
             x_sse_sd(op, xmm, n->rhs->sym->xmm_reg);
         } else if (is_direct_xmm_const(n->rhs, &fbits)) {
-            x_sse_sd_rip(op, xmm, SEC_RDATA, add_f64_const(cg, fbits));
+            int hx = find_hoisted_fconst(cg, fbits);
+            if (hx >= 0) x_sse_sd(op, xmm, hx);
+            else         x_sse_sd_rip(op, xmm, SEC_RDATA, add_f64_const(cg, fbits));
         } else {
             gen_float_xmm(cg, n->rhs, xmm + 1);
             x_sse_sd(op, xmm, xmm + 1);
@@ -818,6 +930,72 @@ static void gen_int_op(CG *cg, TokKind op, Type *t, Pos pos) {
 // ---------------------------------------------------------------------------
 
 static void gen_expr(CG *cg, Node *n);
+static void gen_cond_jump(CG *cg, Node *cond, int target, bool jump_if_true);
+static bool try_gen_u8_pred_lut_val(CG *cg, Node *n);
+static bool try_gen_u8_pred_lut_jump(CG *cg, Node *n, int target, bool jump_if_true);
+
+// Compares string in `(r_ptr, r_len)` against a compile-time literal `(lit, lit_len)` (`lit_len <= 8`),
+// jumping to `target` when equal (if `jump_if_eq`) or not equal (if `!jump_if_eq`).
+// Preserves `r_ptr` and `r_len` (must not be RAX or RCX); clobbers RAX, RCX.
+static void emit_str_lit_cmp_jump(int r_ptr, int r_len, const char *lit, int lit_len,
+                                  int target, bool jump_if_eq, bool skip_len_check) {
+    if (lit_len == 0) {
+        if (!skip_len_check) {
+            x_test_rr(1, r_len, r_len);
+            x_jcc(jump_if_eq ? CC_E : CC_NE, target);
+        } else if (jump_if_eq) {
+            x_jmp(target);
+        }
+        return;
+    }
+    int l_miss = jump_if_eq ? x_label() : target;
+    if (!skip_len_check) {
+        x_alu_ri(ALU_CMP, 1, r_len, lit_len);
+        x_jcc(CC_NE, l_miss);
+    }
+    if (lit_len == 1) {
+        x_cmp_m8_imm(r_ptr, 0, (uint8_t)lit[0]);
+        x_jcc(jump_if_eq ? CC_E : CC_NE, target);
+    } else if (lit_len == 2) {
+        uint16_t v = 0;
+        memcpy(&v, lit, 2);
+        x_load_sized(RAX, r_ptr, 0, 2, false);
+        x_alu_ri(ALU_CMP, 0, RAX, (int32_t)v);
+        x_jcc(jump_if_eq ? CC_E : CC_NE, target);
+    } else if (lit_len == 3) {
+        uint16_t v = 0;
+        memcpy(&v, lit, 2);
+        x_load_sized(RAX, r_ptr, 0, 2, false);
+        x_alu_ri(ALU_CMP, 0, RAX, (int32_t)v);
+        x_jcc(CC_NE, l_miss);
+        x_cmp_m8_imm(r_ptr, 2, (uint8_t)lit[2]);
+        x_jcc(jump_if_eq ? CC_E : CC_NE, target);
+    } else if (lit_len == 4) {
+        uint32_t v = 0;
+        memcpy(&v, lit, 4);
+        x_load_sized(RAX, r_ptr, 0, 4, false);
+        x_alu_ri(ALU_CMP, 0, RAX, (int32_t)v);
+        x_jcc(jump_if_eq ? CC_E : CC_NE, target);
+    } else if (lit_len < 8) {
+        uint32_t v0 = 0, v1 = 0;
+        memcpy(&v0, lit, 4);
+        memcpy(&v1, lit + lit_len - 4, 4);
+        x_load_sized(RAX, r_ptr, 0, 4, false);
+        x_alu_ri(ALU_CMP, 0, RAX, (int32_t)v0);
+        x_jcc(CC_NE, l_miss);
+        x_load_sized(RAX, r_ptr, lit_len - 4, 4, false);
+        x_alu_ri(ALU_CMP, 0, RAX, (int32_t)v1);
+        x_jcc(jump_if_eq ? CC_E : CC_NE, target);
+    } else { // lit_len == 8
+        uint64_t v = 0;
+        memcpy(&v, lit, 8);
+        x_load(RAX, r_ptr, 0);
+        x_mov_ri(RCX, v);
+        x_alu_rr(ALU_CMP, 1, RAX, RCX);
+        x_jcc(jump_if_eq ? CC_E : CC_NE, target);
+    }
+    if (jump_if_eq) x_bind(l_miss);
+}
 static void gen_block(CG *cg, Node *b);
 static bool can_inline_fn(CG *cg, Node *callee);
 static void gen_inline_call(CG *cg, Node *n, Node *callee);
@@ -1060,14 +1238,173 @@ static void gen_lvalue_addr(CG *cg, Node *n) {
     die("internal error: invalid lvalue in gen_lvalue_addr");
 }
 
+// Describes a direct x86-64 memory operand `[base + disp]` or `[base + index*scale + disp]`.
+typedef struct {
+    bool is_sib;
+    int base;
+    int index;
+    int scale;
+    int32_t disp;
+    int size;
+    bool is_signed;
+    Symbol *base_sym;
+    Symbol *idx_sym;
+} MemOp;
+
+static bool match_fast_mem_op(CG *cg, Node *n, MemOp *out) {
+    if (!n || !n->type) return false;
+    Type *t = n->type;
+    if (t->kind == TY_ARRAY || is_aggregate_type(t) || t->kind == TY_SLICE || t == &ty_str) {
+        return false;
+    }
+    if (t->size != 1 && t->size != 2 && t->size != 4 && t->size != 8) return false;
+
+    if (n->kind == N_INDEX) {
+        if (!n->lhs || n->lhs->kind != N_IDENT || n->lhs->implicit_slice || !n->lhs->sym ||
+            n->lhs->sym->is_const_alias || n->lhs->sym->hw_reg < 0) {
+            return false;
+        }
+        Type *bt = n->lhs->type;
+        if (bt->kind != TY_PTR && bt->kind != TY_SLICE && bt != &ty_str) return false;
+        bool safe = cg->release || ((bt->kind == TY_SLICE || bt == &ty_str) && is_range_loop_in_bounds(cg, n->lhs, n->rhs));
+        if (!safe) return false;
+        int idx_reg = -1;
+        int64_t disp_elems = 0;
+        Symbol *idx_sym = NULL;
+        if (match_reg_plus_const(cg, n->rhs, &idx_reg, &disp_elems, &idx_sym)) {
+            int64_t disp_bytes = disp_elems * t->size;
+            if (disp_bytes >= INT32_MIN && disp_bytes <= INT32_MAX) {
+                *out = (MemOp){true, n->lhs->sym->hw_reg, idx_reg, t->size, (int32_t)disp_bytes,
+                               t->size, t->is_signed, n->lhs->sym, idx_sym};
+                return true;
+            }
+        }
+        if (n->rhs && n->rhs->is_const) {
+            int64_t disp_bytes = (int64_t)n->rhs->cval * t->size;
+            if (disp_bytes >= INT32_MIN && disp_bytes <= INT32_MAX) {
+                *out = (MemOp){false, n->lhs->sym->hw_reg, 0, 1, (int32_t)disp_bytes,
+                               t->size, t->is_signed, n->lhs->sym, NULL};
+                return true;
+            }
+        }
+        return false;
+    }
+
+    if (n->kind == N_FIELD && n->lhs && n->lhs->kind == N_IDENT && !n->lhs->implicit_slice && n->lhs->sym) {
+        Symbol *bs = n->lhs->sym;
+        if (n->lhs->type->kind == TY_PTR && cg->release && !bs->is_const_alias && bs->hw_reg >= 0) {
+            *out = (MemOp){false, bs->hw_reg, 0, 1, n->field_offset, t->size, t->is_signed, bs, NULL};
+            return true;
+        }
+        if (is_aggregate_type(n->lhs->type) && !bs->is_global && bs->kind != SYM_PARAM) {
+            *out = (MemOp){false, RBP, 0, 1, slot_disp(bs->slot) + n->field_offset, t->size, t->is_signed, bs, NULL};
+            return true;
+        }
+        return false;
+    }
+
+    if (n->kind == N_DEREF && cg->release && n->lhs && n->lhs->kind == N_IDENT &&
+        !n->lhs->implicit_slice && n->lhs->sym && !n->lhs->sym->is_const_alias && n->lhs->sym->hw_reg >= 0) {
+        *out = (MemOp){false, n->lhs->sym->hw_reg, 0, 1, 0, t->size, t->is_signed, n->lhs->sym, NULL};
+        return true;
+    }
+
+    if (n->kind == N_IDENT && !n->implicit_slice && n->sym && !n->sym->is_global &&
+        !n->sym->is_const_alias && n->sym->hw_reg < 0 && n->sym->xmm_reg < 0 &&
+        (n->sym->kind == SYM_VAR || n->sym->kind == SYM_PARAM)) {
+        // Stack slots always hold 64-bit normalized values!
+        *out = (MemOp){false, RBP, 0, 1, slot_disp(n->sym->slot), 8, t->is_signed, n->sym, NULL};
+        return true;
+    }
+
+    return false;
+}
+
+static bool mem_op_independent_of(MemOp m, Node *expr) {
+    if (m.base_sym) {
+        Symbol *orig = m.base_sym->alias_of ? m.base_sym->alias_of : m.base_sym;
+        if (node_modifies_or_addrs_sym(expr, m.base_sym) || node_modifies_or_addrs_sym(expr, orig)) {
+            return false;
+        }
+    }
+    if (m.idx_sym) {
+        Symbol *orig = m.idx_sym->alias_of ? m.idx_sym->alias_of : m.idx_sym;
+        if (node_modifies_or_addrs_sym(expr, m.idx_sym) || node_modifies_or_addrs_sym(expr, orig)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void emit_mem_load(int dst, MemOp m) {
+    if (m.is_sib) x_load_sib_disp_sized(dst, m.base, m.index, m.scale, m.disp, m.size, m.is_signed);
+    else          x_load_sized(dst, m.base, m.disp, m.size, m.is_signed);
+}
+
+static void emit_mem_store(MemOp m, int src) {
+    if (m.is_sib) x_store_sib_disp_sized(m.base, m.index, m.scale, m.disp, src, m.size);
+    else          x_store_sized(m.base, m.disp, src, m.size);
+}
+
+static void emit_mem_store_imm(MemOp m, int32_t imm) {
+    if (m.is_sib) x_store_sib_disp_imm_sized(m.base, m.index, m.scale, m.disp, imm, m.size);
+    else          x_store_imm_sized(m.base, m.disp, imm, m.size);
+}
+
 static void emit_zero_slot_addr(int addr_slot, uint64_t size) {
     if (size == 0) return;
+    if (size <= 64 && (size % 8) == 0) {
+        x_load(RCX, RBP, slot_disp(addr_slot));
+        x_mov_ri(RAX, 0);
+        for (uint64_t off = 0; off < size; off += 8) {
+            x_store(RCX, (int32_t)off, RAX);
+        }
+        return;
+    }
     x_push(RDI);
     x_load(RDI, RBP, slot_disp(addr_slot));
     x_mov_ri(RAX, 0);
-    x_mov_ri(RCX, size);
-    x_rep_stosb();
+    if (size >= 16) {
+        x_mov_ri(RCX, size / 8);
+        x_rep_stosq();
+        if (size % 8) {
+            x_mov_ri(RCX, size % 8);
+            x_rep_stosb();
+        }
+    } else {
+        x_mov_ri(RCX, size);
+        x_rep_stosb();
+    }
     x_pop(RDI);
+}
+
+static void emit_copy_mem_from_rax(int dst_addr_slot, uint64_t size) {
+    if (size == 0) return;
+    if (size <= 32 && (size % 8) == 0) {
+        x_load(RCX, RBP, slot_disp(dst_addr_slot));
+        for (uint64_t off = 0; off < size; off += 8) {
+            x_load(RDX, RAX, (int32_t)off);
+            x_store(RCX, (int32_t)off, RDX);
+        }
+        return;
+    }
+    x_push(RSI);
+    x_push(RDI);
+    x_mov_rr(1, RSI, RAX);
+    x_load(RDI, RBP, slot_disp(dst_addr_slot));
+    if (size >= 16) {
+        x_mov_ri(RCX, size / 8);
+        x_rep_movsq();
+        if (size % 8) {
+            x_mov_ri(RCX, size % 8);
+            x_rep_movsb();
+        }
+    } else {
+        x_mov_ri(RCX, size);
+        x_rep_movsb();
+    }
+    x_pop(RDI);
+    x_pop(RSI);
 }
 
 // Writes `rhs` (an N_STRUCT_LIT, N_ARRAY_LIT, or arbitrary expression of type `t`)
@@ -1118,14 +1455,7 @@ static void gen_init_at_addr(CG *cg, int addr_slot, Node *rhs, Type *t) {
     }
     if (t->kind == TY_ARRAY || is_aggregate_type(t)) {
         gen_expr(cg, rhs); // RAX = src address
-        x_push(RSI);
-        x_push(RDI);
-        x_mov_rr(1, RSI, RAX);
-        x_load(RDI, RBP, slot_disp(addr_slot));
-        x_mov_ri(RCX, (uint64_t)t->size);
-        x_rep_movsb();
-        x_pop(RDI);
-        x_pop(RSI);
+        emit_copy_mem_from_rax(addr_slot, (uint64_t)t->size);
         return;
     }
     if (t == &ty_str || t->kind == TY_SLICE) {
@@ -1141,6 +1471,9 @@ static void gen_init_at_addr(CG *cg, int addr_slot, Node *rhs, Type *t) {
 }
 
 static void gen_expr(CG *cg, Node *n);
+static void gen_cond_jump(CG *cg, Node *cond, int target, bool jump_if_true);
+static bool try_gen_u8_pred_lut_val(CG *cg, Node *n);
+static bool try_gen_u8_pred_lut_jump(CG *cg, Node *n, int target, bool jump_if_true);
 
 static void gen_print_val(CG *cg, Node *arg, bool with_nl) {
     gen_expr(cg, arg);
@@ -1349,8 +1682,7 @@ static void gen_expr(CG *cg, Node *n) {
         return;
     }
     if (n->is_const && (n->type->kind == TY_INT || n->type->kind == TY_ENUM || n->type == &ty_bool)) {
-        x_mov_ri(RAX, (uint64_t)(int64_t)n->cval);
-        normalize_rax(n->type);
+        x_mov_ri(RAX, norm_const_i64(n->cval, n->type));
         return;
     }
 
@@ -1370,6 +1702,11 @@ static void gen_expr(CG *cg, Node *n) {
         return;
 
     case N_DEREF: {
+        MemOp mop;
+        if (match_fast_mem_op(cg, n, &mop)) {
+            emit_mem_load(RAX, mop);
+            return;
+        }
         Type *elem_t = n->type;
         gen_lvalue_addr(cg, n);
         if (elem_t->kind == TY_ARRAY) {
@@ -1399,6 +1736,109 @@ static void gen_expr(CG *cg, Node *n) {
     }
 
     case N_FIELD: {
+        MemOp mop;
+        if (match_fast_mem_op(cg, n, &mop)) {
+            emit_mem_load(RAX, mop);
+            return;
+        }
+        // Zero-copy aggregate element getter inlining: `vec.get(i).field`
+        // Avoids calling `Vec.get` and copying the entire struct to read one scalar field.
+        if (n->lhs && n->lhs->kind == N_CALL && n->lhs->sym && !n->lhs->sym->is_extern &&
+            n->lhs->sym->decl && n->lhs->sym->decl->body && n->lhs->sym->decl->body->kind == N_BLOCK &&
+            n->lhs->list.len == 2 && is_aggregate_type(n->lhs->type) &&
+            !is_aggregate_type(n->type) && n->type->kind != TY_ARRAY &&
+            n->type->kind != TY_SLICE && n->type != &ty_str) {
+            Node *call = n->lhs;
+            Node *callee = call->sym->decl;
+            Node *cbody = callee->body;
+            Symbol *p_self = callee->list.items[0]->sym;
+            Symbol *p_idx  = callee->list.items[1]->sym;
+            if (p_self && p_idx && p_idx->type && p_idx->type->kind == TY_INT &&
+                (is_aggregate_type(p_self->type) || p_self->type->kind == TY_PTR) &&
+                cbody->list.len >= 1 && cbody->list.len <= 2) {
+                Node *ret = cbody->list.items[cbody->list.len - 1];
+                bool ok = (ret && ret->kind == N_RETURN && ret->lhs &&
+                           ret->lhs->kind == N_INDEX &&
+                           ret->lhs->lhs && ret->lhs->lhs->kind == N_FIELD &&
+                           ret->lhs->lhs->lhs && ret->lhs->lhs->lhs->kind == N_IDENT &&
+                           ret->lhs->lhs->lhs->sym == p_self &&
+                           ret->lhs->lhs->type && ret->lhs->lhs->type->kind == TY_PTR &&
+                           ret->lhs->rhs && ret->lhs->rhs->kind == N_IDENT && ret->lhs->rhs->sym == p_idx);
+                // Optional leading `assert(idx >= 0 && idx < self.len_field, msg)` check.
+                int32_t len_off = -1;
+                Node *assert_stmt = (cbody->list.len == 2) ? cbody->list.items[0] : NULL;
+                if (ok && assert_stmt) {
+                    ok = false;
+                    if (assert_stmt->kind == N_EXPR_STMT && assert_stmt->lhs &&
+                        assert_stmt->lhs->kind == N_CALL && assert_stmt->lhs->sym &&
+                        strcmp(assert_stmt->lhs->sym->name, "assert") == 0 &&
+                        assert_stmt->lhs->list.len == 2) {
+                        Node *ac = assert_stmt->lhs->list.items[0];
+                        if (ac && ac->kind == N_BINARY && ac->op == T_ANDAND &&
+                            ac->lhs && ac->lhs->kind == N_BINARY && ac->lhs->op == T_GE &&
+                            ac->lhs->lhs && ac->lhs->lhs->kind == N_IDENT && ac->lhs->lhs->sym == p_idx &&
+                            ac->lhs->rhs && ac->lhs->rhs->is_const && ac->lhs->rhs->cval == 0 &&
+                            ac->rhs && ac->rhs->kind == N_BINARY && ac->rhs->op == T_LT &&
+                            ac->rhs->lhs && ac->rhs->lhs->kind == N_IDENT && ac->rhs->lhs->sym == p_idx &&
+                            ac->rhs->rhs && ac->rhs->rhs->kind == N_FIELD &&
+                            ac->rhs->rhs->lhs && ac->rhs->rhs->lhs->kind == N_IDENT &&
+                            ac->rhs->rhs->lhs->sym == p_self &&
+                            ac->rhs->rhs->type && ac->rhs->rhs->type->kind == TY_INT &&
+                            ac->rhs->rhs->type->size == 8) {
+                            len_off = ac->rhs->rhs->field_offset;
+                            ok = true;
+                        }
+                    }
+                }
+                if (ok) {
+                    int32_t data_off = ret->lhs->lhs->field_offset;
+                    int elem_sz = n->lhs->type->size;
+                    int self_reg = -1;
+                    int self_slot = 0;
+                    Node *arg0 = call->list.items[0];
+                    // Note: `v: Vec[T]` method receiver on `*Vec[T]` auto-derefs via N_DEREF.
+                    Node *ptr_arg0 = (arg0->kind == N_DEREF && arg0->lhs && arg0->lhs->type->kind == TY_PTR) ? arg0->lhs : arg0;
+                    if (ptr_arg0->kind == N_IDENT && !ptr_arg0->implicit_slice && ptr_arg0->sym &&
+                        !ptr_arg0->sym->is_const_alias && ptr_arg0->sym->hw_reg >= 0 &&
+                        ptr_arg0->type->kind == TY_PTR) {
+                        self_reg = ptr_arg0->sym->hw_reg;
+                    } else if (is_call_free_expr(call->list.items[1], cg->release) && cg->scratch_depth < 4) {
+                        gen_expr(cg, ptr_arg0);
+                        self_reg = R8 + cg->scratch_depth++;
+                        x_mov_rr(1, self_reg, RAX);
+                    } else {
+                        gen_expr(cg, ptr_arg0);
+                        self_slot = push_temp(cg);
+                    }
+                    int idx_reg = RAX;
+                    if (call->list.items[1]->kind == N_IDENT && !call->list.items[1]->implicit_slice &&
+                        call->list.items[1]->sym && !call->list.items[1]->sym->is_const_alias &&
+                        call->list.items[1]->sym->hw_reg >= 0) {
+                        idx_reg = call->list.items[1]->sym->hw_reg;
+                    } else {
+                        gen_expr(cg, call->list.items[1]);
+                    }
+                    if (self_slot > 0) {
+                        pop_temp(cg, self_slot, RDX);
+                        self_reg = RDX;
+                    }
+                    if (len_off >= 0) {
+                        x_alu_rm(ALU_CMP, 1, idx_reg, self_reg, len_off);
+                        emit_trap_if(cg, CC_AE, n->pos, "Vec.get: index out of bounds");
+                    }
+                    x_load(RCX, self_reg, data_off); // RCX = v.data
+                    if (self_slot == 0 && self_reg >= R8 && self_reg <= R11) cg->scratch_depth--;
+                    if (elem_sz == 1 || elem_sz == 2 || elem_sz == 4 || elem_sz == 8) {
+                        x_load_sib_disp_sized(RAX, RCX, idx_reg, elem_sz, n->field_offset, n->type->size, n->type->is_signed);
+                    } else {
+                        if (idx_reg != RAX) x_mov_rr(1, RAX, idx_reg);
+                        scale_reg_by_size(RAX, elem_sz, RDX);
+                        x_load_sib_disp_sized(RAX, RCX, RAX, 1, n->field_offset, n->type->size, n->type->is_signed);
+                    }
+                    return;
+                }
+            }
+        }
         Type *ft = n->type;
         gen_lvalue_addr(cg, n);
         if (ft->kind == TY_ARRAY) {
@@ -1637,24 +2077,11 @@ static void gen_expr(CG *cg, Node *n) {
     }
 
     case N_BINARY: {
-        if (n->op == T_ANDAND) {
-            int l_false = x_label(), l_end = x_label();
-            gen_expr(cg, n->lhs);
-            x_test_rr(0, RAX, RAX);
-            x_jcc(CC_E, l_false);
-            gen_expr(cg, n->rhs);
-            x_jmp(l_end);
-            x_bind(l_false);
-            x_mov_ri(RAX, 0);
-            x_bind(l_end);
-            return;
-        }
-        if (n->op == T_OROR) {
+        if (n->op == T_ANDAND || n->op == T_OROR) {
+            if (try_gen_u8_pred_lut_val(cg, n)) return;
             int l_true = x_label(), l_end = x_label();
-            gen_expr(cg, n->lhs);
-            x_test_rr(0, RAX, RAX);
-            x_jcc(CC_NE, l_true);
-            gen_expr(cg, n->rhs);
+            gen_cond_jump(cg, n, l_true, true);
+            x_mov_ri(RAX, 0);
             x_jmp(l_end);
             x_bind(l_true);
             x_mov_ri(RAX, 1);
@@ -1664,6 +2091,22 @@ static void gen_expr(CG *cg, Node *n) {
 
         // String equality (`s1 == s2`, `s1 != s2`).
         if (n->lhs->type == &ty_str) {
+            Node *dyn = NULL, *lit = NULL;
+            if (n->rhs->kind == N_STR && n->rhs->str_len <= 8)      { dyn = n->lhs; lit = n->rhs; }
+            else if (n->lhs->kind == N_STR && n->lhs->str_len <= 8) { dyn = n->rhs; lit = n->lhs; }
+            if (dyn && lit) {
+                gen_expr(cg, dyn); // RAX = ptr, RDX = len
+                x_mov_rr(1, R10, RAX);
+                x_mov_rr(1, R11, RDX);
+                int l_eq = x_label(), l_done = x_label();
+                emit_str_lit_cmp_jump(R10, R11, lit->str, lit->str_len, l_eq, true, false);
+                x_mov_ri(RAX, n->op == T_NE ? 1 : 0);
+                x_jmp(l_done);
+                x_bind(l_eq);
+                x_mov_ri(RAX, n->op == T_NE ? 0 : 1);
+                x_bind(l_done);
+                return;
+            }
             gen_expr(cg, n->lhs); // RAX = ptr1, RDX = len1
             int s_ptr1 = push_temp(cg);
             x_mov_rr(1, RAX, RDX);
@@ -1683,14 +2126,14 @@ static void gen_expr(CG *cg, Node *n) {
         // Fast XMM register-tree evaluation for floating-point arithmetic & comparisons.
         if (n->lhs->type->kind == TY_FLOAT) {
             if ((n->op == T_PLUS || n->op == T_MINUS || n->op == T_STAR || n->op == T_SLASH) &&
-                can_eval_xmm(n, 0)) {
+                can_eval_xmm(cg, n, 0)) {
                 gen_float_xmm(cg, n, 0);
                 xmm_f64_to_gpr(RAX, 0, n->type);
                 return;
             }
             if ((n->op == T_EQ || n->op == T_NE || n->op == T_LT ||
                  n->op == T_LE || n->op == T_GT || n->op == T_GE) &&
-                can_eval_xmm(n->lhs, 0) && can_eval_xmm(n->rhs, 1)) {
+                can_eval_xmm(cg, n->lhs, 0) && can_eval_xmm(cg, n->rhs, 1)) {
                 gen_float_xmm(cg, n->lhs, 0);
                 gen_float_xmm(cg, n->rhs, 1);
                 emit_xmm_cmp_rax(n->op);
@@ -1827,8 +2270,79 @@ static void gen_expr(CG *cg, Node *n) {
                     }
                     return;
                 }
-                // Positive non-power-of-two constant divisor (> 1): cannot be 0 or -1,
-                // so skip both runtime trap branches and divide directly.
+                // Positive non-power-of-two constant divisor (> 1): use Granlund-Montgomery
+                // magic reciprocal multiplication instead of slow `idiv`/`div`.
+                if (cg->scratch_depth < 2) {
+                    uint64_t d = (uint64_t)(uint32_t)imm32;
+                    typedef unsigned __int128 u128;
+                    if (!lt->is_signed || is_nonneg_expr(n->lhs)) {
+                        u128 two64 = (u128)1 << 64;
+                        uint64_t nc = (uint64_t)(two64 - 1 - (two64 % d));
+                        int p = 64;
+                        u128 m = 0;
+                        while (p < 127) {
+                            u128 two_p = (u128)1 << p;
+                            u128 rem = d - (two_p % d);
+                            if (two_p > (u128)nc * rem) {
+                                m = (two_p + rem) / d;
+                                break;
+                            }
+                            p++;
+                        }
+                        if (n->op == T_PERCENT) x_mov_rr(1, R10, RAX); // save dividend
+                        if (m < two64) {
+                            x_mov_ri(RCX, (uint64_t)m);
+                            x_f7(4, 1, RCX); // mul rcx -> RDX = high64
+                            if (p > 64) x_shift_imm(5, 1, RDX, (uint8_t)(p - 64));
+                            x_mov_rr(1, RAX, RDX);
+                        } else {
+                            x_mov_rr(1, R11, RAX); // save dividend for (n - t) >> 1 + t
+                            x_mov_ri(RCX, (uint64_t)m);
+                            x_f7(4, 1, RCX); // RDX = t = mulhu(n, m_lo)
+                            x_alu_rr(ALU_SUB, 1, R11, RDX);
+                            x_shift_imm(5, 1, R11, 1);
+                            x_alu_rr(ALU_ADD, 1, R11, RDX);
+                            if (p > 65) x_shift_imm(5, 1, R11, (uint8_t)(p - 65));
+                            x_mov_rr(1, RAX, R11);
+                        }
+                        if (n->op == T_PERCENT) {
+                            x_imul_rri(1, RCX, RAX, imm32);
+                            x_mov_rr(1, RAX, R10);
+                            x_alu_rr(ALU_SUB, 1, RAX, RCX);
+                        }
+                    } else {
+                        u128 two63 = (u128)1 << 63;
+                        uint64_t nc = (uint64_t)(two63 - 1 - (two63 % d));
+                        int p = 64;
+                        u128 m = 0;
+                        while (p < 127) {
+                            u128 two_p = (u128)1 << p;
+                            u128 rem = d - (two_p % d);
+                            if (two_p > (u128)nc * rem) {
+                                m = (two_p + rem) / d;
+                                break;
+                            }
+                            p++;
+                        }
+                        x_mov_rr(1, R10, RAX); // save original signed dividend
+                        x_mov_ri(RCX, (uint64_t)m);
+                        x_f7(5, 1, RCX); // imul rcx -> RDX = signed high64
+                        if (m >= two63) {
+                            x_alu_rr(ALU_ADD, 1, RDX, R10);
+                        }
+                        if (p > 64) x_shift_imm(7, 1, RDX, (uint8_t)(p - 64));
+                        x_mov_rr(1, RAX, R10);
+                        x_shift_imm(5, 1, RAX, 63); // sign bit (0 or 1)
+                        x_alu_rr(ALU_ADD, 1, RAX, RDX); // RAX = quotient
+                        if (n->op == T_PERCENT) {
+                            x_imul_rri(1, RCX, RAX, imm32);
+                            x_mov_rr(1, RAX, R10);
+                            x_alu_rr(ALU_SUB, 1, RAX, RCX);
+                        }
+                    }
+                    normalize_rax(lt);
+                    return;
+                }
                 x_mov_ri(RCX, (uint64_t)(int64_t)imm32);
                 if (lt->is_signed) {
                     x_cqo();
@@ -1845,6 +2359,32 @@ static void gen_expr(CG *cg, Node *n) {
 
         // Evaluate left to right (spec §7.2); skip stack spill when RHS is a leaf operand
         // or when RHS is call-free and a volatile scratch register (R8..R11) is free.
+        if (n->lhs->type->kind == TY_INT &&
+            n->rhs->kind == N_IDENT && !n->rhs->implicit_slice &&
+            n->rhs->sym && !n->rhs->sym->is_const_alias && n->rhs->sym->hw_reg >= 0 &&
+            (n->op == T_PLUS || n->op == T_PLUSW || n->op == T_MINUS || n->op == T_MINUSW ||
+             n->op == T_STAR || n->op == T_STARW || n->op == T_AMP || n->op == T_PIPE || n->op == T_CARET)) {
+            gen_expr(cg, n->lhs);
+            gen_int_op_src_reg(cg, n->op, n->lhs->type, n->pos, n->rhs->sym->hw_reg);
+            return;
+        }
+        MemOp rmop_bin;
+        if (n->lhs->type->kind == TY_INT && n->lhs->type->size == 8 &&
+            (cg->release || n->op == T_PLUSW || n->op == T_MINUSW || n->op == T_AMP || n->op == T_PIPE || n->op == T_CARET) &&
+            (n->op == T_PLUS || n->op == T_PLUSW || n->op == T_MINUS || n->op == T_MINUSW ||
+             n->op == T_AMP || n->op == T_PIPE || n->op == T_CARET) &&
+            is_call_free_expr(n->lhs, cg->release) &&
+            match_fast_mem_op(cg, n->rhs, &rmop_bin) && rmop_bin.size == 8 &&
+            mem_op_independent_of(rmop_bin, n->lhs)) {
+            gen_expr(cg, n->lhs);
+            int alu = (n->op == T_PLUS || n->op == T_PLUSW)   ? ALU_ADD
+                    : (n->op == T_MINUS || n->op == T_MINUSW) ? ALU_SUB
+                    : (n->op == T_AMP)                        ? ALU_AND
+                    : (n->op == T_PIPE)                       ? ALU_OR : ALU_XOR;
+            if (rmop_bin.is_sib) x_alu_rm_sib_disp(alu, 1, RAX, rmop_bin.base, rmop_bin.index, rmop_bin.scale, rmop_bin.disp);
+            else                 x_alu_rm(alu, 1, RAX, rmop_bin.base, rmop_bin.disp);
+            return;
+        }
         if (is_simple_expr(n->rhs)) {
             gen_expr(cg, n->lhs);
             gen_simple_into_reg(n->rhs, RCX);
@@ -1984,6 +2524,9 @@ static void gen_expr(CG *cg, Node *n) {
         // single register/stack argument, and the callee copies the 16 bytes into
         // its local slice slot in the prologue.
         bool is_indirect = (n->sym == NULL && n->lhs != NULL);
+        if (!is_indirect && n->type == &ty_bool && try_gen_u8_pred_lut_val(cg, n)) {
+            return;
+        }
         if (!is_indirect && n->sym && !n->sym->is_extern && can_inline_fn(cg, n->sym->decl)) {
             gen_inline_call(cg, n, n->sym->decl);
             return;
@@ -2016,8 +2559,12 @@ static void gen_expr(CG *cg, Node *n) {
         }
         if (fast_args) {
             if (nargs > 0) {
-                gen_expr(cg, n->list.items[0]);
-                x_mov_rr(1, RCX, RAX);
+                if (is_simple_expr(n->list.items[0])) {
+                    gen_simple_into_reg(n->list.items[0], RCX);
+                } else {
+                    gen_expr(cg, n->list.items[0]);
+                    x_mov_rr(1, RCX, RAX);
+                }
                 if (n->sym->is_extern && n->sym->decl->list.items[0]->type->kind == TY_FLOAT) {
                     x_movq_xmm_gpr(0, RCX);
                 }
@@ -2165,40 +2712,64 @@ static void gen_block(CG *cg, Node *b);
 static void gen_assign(CG *cg, Node *n) {
     if (n->lhs && (n->lhs->kind == N_INDEX || n->lhs->kind == N_DEREF || n->lhs->kind == N_FIELD)) {
         Type *elem_t = n->lhs->type;
-        if (n->op == T_ASSIGN && cg->release && n->lhs->kind == N_INDEX &&
-            n->lhs->lhs->kind == N_IDENT && !n->lhs->lhs->implicit_slice &&
-            n->lhs->lhs->sym && !n->lhs->lhs->sym->is_const_alias &&
-            n->lhs->lhs->sym->hw_reg >= 0 &&
-            (n->lhs->lhs->type->kind == TY_SLICE || n->lhs->lhs->type->kind == TY_PTR) &&
-            (elem_t->size == 1 || elem_t->size == 2 || elem_t->size == 4 || elem_t->size == 8) &&
-            !is_aggregate_type(elem_t)) {
-            Symbol *base_sym = n->lhs->lhs->sym;
-            int idx_reg = -1;
-            int64_t disp_elems = 0;
-            Symbol *idx_sym = NULL;
-            if (match_reg_plus_const(cg, n->lhs->rhs, &idx_reg, &disp_elems, &idx_sym)) {
-                int64_t disp_bytes = disp_elems * elem_t->size;
-                Symbol *base_orig = base_sym->alias_of ? base_sym->alias_of : base_sym;
-                Symbol *idx_orig = (idx_sym && idx_sym->alias_of) ? idx_sym->alias_of : idx_sym;
-                if (disp_bytes >= INT32_MIN && disp_bytes <= INT32_MAX &&
-                    is_call_free_expr(n->rhs, true) &&
-                    !node_modifies_or_addrs_sym(n->rhs, base_sym) &&
-                    !node_modifies_or_addrs_sym(n->rhs, base_orig) &&
-                    (!idx_sym || (!node_modifies_or_addrs_sym(n->rhs, idx_sym) &&
-                                  !node_modifies_or_addrs_sym(n->rhs, idx_orig)))) {
+        MemOp mop;
+        if (match_fast_mem_op(cg, n->lhs, &mop) && mem_op_independent_of(mop, n->rhs)) {
+            if (n->op == T_ASSIGN) {
+                int32_t imm32 = 0;
+                if (fits_imm32(n->rhs, &imm32)) {
+                    emit_mem_store_imm(mop, imm32);
+                    return;
+                }
+                if (n->rhs->kind == N_IDENT && !n->rhs->implicit_slice && n->rhs->sym &&
+                    !n->rhs->sym->is_const_alias && n->rhs->sym->hw_reg >= 0 &&
+                    n->rhs->type->kind != TY_SLICE && n->rhs->type != &ty_str) {
+                    emit_mem_store(mop, n->rhs->sym->hw_reg);
+                    return;
+                }
+                if (is_call_free_expr(n->rhs, cg->release) || is_simple_expr(n->rhs)) {
                     if (is_simple_expr(n->rhs)) gen_simple_into_reg(n->rhs, RAX);
                     else                        gen_expr(cg, n->rhs);
-                    x_store_sib_disp_sized(base_sym->hw_reg, idx_reg, elem_t->size,
-                                           (int32_t)disp_bytes, RAX, elem_t->size);
+                    emit_mem_store(mop, RAX);
                     return;
+                }
+            } else if (mop.size == 8 && elem_t->kind == TY_INT) {
+                TokKind binop = assign_to_binop(n->op);
+                bool safe_alu = (binop == T_AMP || binop == T_PIPE || binop == T_CARET) ||
+                                ((binop == T_PLUS || binop == T_PLUSW || binop == T_MINUS || binop == T_MINUSW) &&
+                                 (cg->release || binop == T_PLUSW || binop == T_MINUSW));
+                if (safe_alu) {
+                    int alu = (binop == T_PLUS || binop == T_PLUSW)   ? ALU_ADD
+                            : (binop == T_MINUS || binop == T_MINUSW) ? ALU_SUB
+                            : (binop == T_AMP)                        ? ALU_AND
+                            : (binop == T_PIPE)                       ? ALU_OR : ALU_XOR;
+                    int32_t imm32 = 0;
+                    if (fits_imm32(n->rhs, &imm32)) {
+                        if (mop.is_sib) x_alu_mi_sib_disp(alu, 1, mop.base, mop.index, mop.scale, mop.disp, imm32);
+                        else            x_alu_mi(alu, 1, mop.base, mop.disp, imm32);
+                        return;
+                    }
+                    if (n->rhs->kind == N_IDENT && !n->rhs->implicit_slice && n->rhs->sym &&
+                        !n->rhs->sym->is_const_alias && n->rhs->sym->hw_reg >= 0) {
+                        if (mop.is_sib) x_alu_mr_sib_disp(alu, 1, mop.base, mop.index, mop.scale, mop.disp, n->rhs->sym->hw_reg);
+                        else            x_alu_mr(alu, 1, mop.base, mop.disp, n->rhs->sym->hw_reg);
+                        return;
+                    }
+                    if (is_call_free_expr(n->rhs, cg->release) || is_simple_expr(n->rhs)) {
+                        if (is_simple_expr(n->rhs)) gen_simple_into_reg(n->rhs, RAX);
+                        else                        gen_expr(cg, n->rhs);
+                        if (mop.is_sib) x_alu_mr_sib_disp(alu, 1, mop.base, mop.index, mop.scale, mop.disp, RAX);
+                        else            x_alu_mr(alu, 1, mop.base, mop.disp, RAX);
+                        return;
+                    }
                 }
             }
         }
         if (n->op == T_ASSIGN && elem_t->kind != TY_ARRAY && !is_aggregate_type(elem_t) &&
             elem_t->kind != TY_SLICE && elem_t != &ty_str) {
-            if (n->rhs->is_const && elem_t->size == 1 && (elem_t->kind == TY_INT || elem_t == &ty_bool)) {
+            int32_t imm32 = 0;
+            if (fits_imm32(n->rhs, &imm32) && (elem_t->size == 1 || elem_t->size == 2 || elem_t->size == 4 || elem_t->size == 8)) {
                 gen_lvalue_addr(cg, n->lhs);
-                x_store8_imm(RAX, 0, (uint8_t)n->rhs->cval);
+                x_store_imm_sized(RAX, 0, imm32, elem_t->size);
                 return;
             }
             if (is_simple_expr(n->rhs)) {
@@ -2268,7 +2839,7 @@ static void gen_assign(CG *cg, Node *n) {
                 gen_float_xmm(cg, n->rhs, s->xmm_reg);
                 return;
             }
-            if (can_eval_xmm(n->rhs, 0)) {
+            if (can_eval_xmm(cg, n->rhs, 0)) {
                 gen_float_xmm(cg, n->rhs, 0);
                 x_movsd_rr(s->xmm_reg, 0);
                 return;
@@ -2277,6 +2848,39 @@ static void gen_assign(CG *cg, Node *n) {
         if (s->hw_reg >= 0 && is_simple_expr(n->rhs)) {
             gen_simple_into_reg(n->rhs, s->hw_reg);
             return;
+        }
+        if (s->hw_reg >= 0 && s->type->kind != TY_FLOAT) {
+            MemOp rmop;
+            if (match_fast_mem_op(cg, n->rhs, &rmop)) {
+                emit_mem_load(s->hw_reg, rmop);
+                return;
+            }
+        }
+        // 3-operand LEA for `dst = a + b`, `dst = a + imm`, `dst = a - imm` on 64-bit integers.
+        if (s->hw_reg >= 0 && !s->is_const_alias && s->type->kind == TY_INT && s->type->size == 8 &&
+            n->rhs->kind == N_BINARY &&
+            ((n->rhs->op == T_PLUSW || n->rhs->op == T_MINUSW) ||
+             (cg->release && (n->rhs->op == T_PLUS || n->rhs->op == T_MINUS)))) {
+            Node *rl = n->rhs->lhs, *rr = n->rhs->rhs;
+            bool lreg = (rl->kind == N_IDENT && !rl->implicit_slice && rl->sym &&
+                         !rl->sym->is_const_alias && rl->sym->hw_reg >= 0);
+            bool rreg = (rr->kind == N_IDENT && !rr->implicit_slice && rr->sym &&
+                         !rr->sym->is_const_alias && rr->sym->hw_reg >= 0);
+            int32_t imm32 = 0;
+            if (lreg && fits_imm32(rr, &imm32)) {
+                if (n->rhs->op == T_PLUS || n->rhs->op == T_PLUSW) {
+                    x_lea(s->hw_reg, rl->sym->hw_reg, imm32);
+                    return;
+                }
+                if (imm32 != INT32_MIN) {
+                    x_lea(s->hw_reg, rl->sym->hw_reg, -imm32);
+                    return;
+                }
+            }
+            if ((n->rhs->op == T_PLUS || n->rhs->op == T_PLUSW) && lreg && rreg) {
+                x_lea_sib(s->hw_reg, rl->sym->hw_reg, rr->sym->hw_reg, 1);
+                return;
+            }
         }
         if (cg->release && s->hw_reg >= 0 && !s->is_const_alias &&
             s->type->kind == TY_INT && s->type->size == 8 &&
@@ -2288,8 +2892,24 @@ static void gen_assign(CG *cg, Node *n) {
         return;
     }
 
-    // Fast in-register compound assignment (`i += 1`, `x -= 2`, `mask |= 4`, `x <<= 1`, ...).
+    // Fast in-memory compound assignment for 64-bit stack variables (`sp += 1`, `sp -= 1`).
     int32_t imm32 = 0;
+    if (s->hw_reg < 0 && !s->is_global && s->type->kind == TY_INT && s->type->size == 8 &&
+        fits_imm32(n->rhs, &imm32)) {
+        TokKind binop = assign_to_binop(n->op);
+        if (binop == T_AMP || binop == T_PIPE || binop == T_CARET ||
+            ((binop == T_PLUS || binop == T_PLUSW || binop == T_MINUS || binop == T_MINUSW) &&
+             (cg->release || binop == T_PLUSW || binop == T_MINUSW))) {
+            int alu = (binop == T_PLUS || binop == T_PLUSW)   ? ALU_ADD
+                    : (binop == T_MINUS || binop == T_MINUSW) ? ALU_SUB
+                    : (binop == T_AMP)                        ? ALU_AND
+                    : (binop == T_PIPE)                       ? ALU_OR : ALU_XOR;
+            x_alu_mi(alu, 1, RBP, slot_disp(s->slot), imm32);
+            return;
+        }
+    }
+
+    // Fast in-register compound assignment (`i += 1`, `x -= 2`, `mask |= 4`, `x <<= 1`, ...).
     if (s->hw_reg >= 0 && s->type->kind == TY_INT) {
         int r = s->hw_reg;
         TokKind binop = assign_to_binop(n->op);
@@ -2305,6 +2925,36 @@ static void gen_assign(CG *cg, Node *n) {
             }
         }
         if (fits_imm32(n->rhs, &imm32)) {
+            if ((binop == T_STAR || binop == T_STARW) && (cg->release || binop == T_STARW)) {
+                if (imm32 == 0) {
+                    x_mov_ri(r, 0);
+                } else if (imm32 == 1) {
+                    // no-op
+                } else if (imm32 > 0 && (imm32 & (imm32 - 1)) == 0) {
+                    int k = 0;
+                    while ((1 << k) < imm32) k++;
+                    x_shift_imm(4, 1, r, (uint8_t)k);
+                } else {
+                    x_imul_rri(1, r, r, imm32);
+                }
+                normalize_reg(r, s->type);
+                return;
+            }
+            if ((binop == T_SLASH || binop == T_PERCENT) && imm32 > 0 && (imm32 & (imm32 - 1)) == 0 &&
+                (!s->type->is_signed || s->known_nonneg)) {
+                if (binop == T_SLASH) {
+                    if (imm32 > 1) {
+                        int k = 0;
+                        while ((1 << k) < imm32) k++;
+                        x_shift_imm(5, 1, r, (uint8_t)k);
+                    }
+                } else {
+                    if (imm32 == 1) x_mov_ri(r, 0);
+                    else            x_alu_ri(ALU_AND, 1, r, imm32 - 1);
+                }
+                normalize_reg(r, s->type);
+                return;
+            }
             if (binop == T_AMP || binop == T_PIPE || binop == T_CARET) {
                 int alu = (binop == T_AMP) ? ALU_AND : (binop == T_PIPE) ? ALU_OR : ALU_XOR;
                 x_alu_ri(alu, 1, r, imm32);
@@ -2316,7 +2966,9 @@ static void gen_assign(CG *cg, Node *n) {
                 int alu = (binop == T_PLUS || binop == T_PLUSW) ? ALU_ADD : ALU_SUB;
                 if (is_wrap || cg->release) {
                     x_alu_ri(alu, 1, r, imm32);
-                    normalize_reg(r, s->type);
+                    if (!(alu == ALU_ADD && imm32 == 1 && s == cg->no_ovf_inc_sym)) {
+                        normalize_reg(r, s->type);
+                    }
                     return;
                 }
                 if (s->type->size == 8) {
@@ -2365,10 +3017,12 @@ static void gen_assign(CG *cg, Node *n) {
                     return;
                 }
                 if (is_direct_xmm_const(n->rhs, &fbits)) {
-                    x_sse_sd_rip(op, s->xmm_reg, SEC_RDATA, add_f64_const(cg, fbits));
+                    int hx = find_hoisted_fconst(cg, fbits);
+                    if (hx >= 0) x_sse_sd(op, s->xmm_reg, hx);
+                    else         x_sse_sd_rip(op, s->xmm_reg, SEC_RDATA, add_f64_const(cg, fbits));
                     return;
                 }
-                if (can_eval_xmm(n->rhs, 0)) {
+                if (can_eval_xmm(cg, n->rhs, 0)) {
                     gen_float_xmm(cg, n->rhs, 0);
                 } else {
                     gen_expr(cg, n->rhs);
@@ -2377,7 +3031,7 @@ static void gen_assign(CG *cg, Node *n) {
                 x_sse_sd(op, s->xmm_reg, 0);
                 return;
             }
-            if (can_eval_xmm(n->rhs, 1)) {
+            if (can_eval_xmm(cg, n->rhs, 1)) {
                 if (s->hw_reg >= 0) {
                     x_movq_xmm_gpr(0, s->hw_reg);
                 } else {
@@ -2416,11 +3070,288 @@ static void gen_assign(CG *cg, Node *n) {
     store_var(s, RAX);
 }
 
+// ---------------------------------------------------------------------------
+// Compile-time u8 Character-Class LUT, Range-Check Folding & Branchless If
+// ---------------------------------------------------------------------------
+
+static bool is_u8_type(Type *t) {
+    return t && t->kind == TY_INT && t->size == 1 && !t->is_signed;
+}
+
+static bool same_pure_u8_expr(Node *a, Node *b) {
+    if (!a || !b || !is_u8_type(a->type) || !is_u8_type(b->type)) return false;
+    if (a->kind == N_IDENT && b->kind == N_IDENT && !a->implicit_slice && !b->implicit_slice) {
+        return a->sym && a->sym == b->sym;
+    }
+    if (a->kind == N_INDEX && b->kind == N_INDEX &&
+        a->lhs && b->lhs && a->lhs->kind == N_IDENT && b->lhs->kind == N_IDENT &&
+        !a->lhs->implicit_slice && !b->lhs->implicit_slice && a->lhs->sym && a->lhs->sym == b->lhs->sym &&
+        a->rhs && b->rhs) {
+        if (a->rhs->kind == N_IDENT && b->rhs->kind == N_IDENT &&
+            !a->rhs->implicit_slice && !b->rhs->implicit_slice && a->rhs->sym == b->rhs->sym) {
+            return true;
+        }
+        if (a->rhs->kind == N_BINARY && b->rhs->kind == N_BINARY && a->rhs->op == b->rhs->op &&
+            (a->rhs->op == T_PLUS || a->rhs->op == T_MINUS) &&
+            a->rhs->lhs && b->rhs->lhs && a->rhs->lhs->kind == N_IDENT && b->rhs->lhs->kind == N_IDENT &&
+            a->rhs->lhs->sym == b->rhs->lhs->sym &&
+            a->rhs->rhs && b->rhs->rhs && a->rhs->rhs->is_const && b->rhs->rhs->is_const &&
+            a->rhs->rhs->cval == b->rhs->rhs->cval) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool is_pure_u8_target(Node *n) {
+    if (!n || !is_u8_type(n->type)) return false;
+    if (n->kind == N_IDENT && !n->implicit_slice && n->sym && !n->sym->is_const_alias) return true;
+    if (n->kind == N_INDEX && n->lhs && n->lhs->kind == N_IDENT && !n->lhs->implicit_slice && n->lhs->sym && n->rhs) {
+        if (n->rhs->kind == N_IDENT && !n->rhs->implicit_slice && n->rhs->sym) return true;
+        if (n->rhs->kind == N_BINARY && (n->rhs->op == T_PLUS || n->rhs->op == T_MINUS) &&
+            n->rhs->lhs && n->rhs->lhs->kind == N_IDENT && !n->rhs->lhs->implicit_slice && n->rhs->lhs->sym &&
+            n->rhs->rhs && n->rhs->rhs->is_const) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Analyzes whether `n` is a pure boolean predicate over a single u8 expression `target`,
+// optionally unwrapping single-return-expr u8->bool helper calls (e.g. `is_space`, `fmt_is_alpha`).
+static bool analyze_u8_pred(Node *n, Symbol *bound_param, Node **target, int *cmp_count, int depth) {
+    if (!n || depth > 16) return false;
+    if (n->kind == N_UNARY && n->op == T_BANG) {
+        return analyze_u8_pred(n->lhs, bound_param, target, cmp_count, depth + 1);
+    }
+    if (n->kind == N_BINARY && (n->op == T_ANDAND || n->op == T_OROR)) {
+        return analyze_u8_pred(n->lhs, bound_param, target, cmp_count, depth + 1) &&
+               analyze_u8_pred(n->rhs, bound_param, target, cmp_count, depth + 1);
+    }
+    if (n->kind == N_BINARY &&
+        (n->op == T_EQ || n->op == T_NE || n->op == T_LT || n->op == T_LE || n->op == T_GT || n->op == T_GE)) {
+        Node *var_side = NULL;
+        Node *const_side = NULL;
+        if (n->rhs && n->rhs->is_const && n->lhs && is_u8_type(n->lhs->type)) {
+            var_side = n->lhs; const_side = n->rhs;
+        } else if (n->lhs && n->lhs->is_const && n->rhs && is_u8_type(n->rhs->type)) {
+            var_side = n->rhs; const_side = n->lhs;
+        } else {
+            return false;
+        }
+        (void)const_side;
+        if (bound_param) {
+            if (var_side->kind != N_IDENT || var_side->implicit_slice || var_side->sym != bound_param) return false;
+        } else {
+            if (!is_pure_u8_target(var_side)) return false;
+            if (!*target) *target = var_side;
+            else if (!same_pure_u8_expr(*target, var_side)) return false;
+        }
+        (*cmp_count)++;
+        return true;
+    }
+    if (n->kind == N_CALL && n->sym && !n->sym->is_extern && n->sym->decl &&
+        n->sym->decl->body && n->sym->decl->body->kind == N_BLOCK &&
+        n->sym->decl->body->list.len == 1 && n->list.len == 1) {
+        Node *callee = n->sym->decl;
+        Node *ret = callee->body->list.items[0];
+        Symbol *ps = callee->list.items[0]->sym;
+        if (!ret || ret->kind != N_RETURN || !ret->lhs || !ps || !is_u8_type(ps->type)) return false;
+        Node *arg = n->list.items[0];
+        if (bound_param) {
+            if (arg->kind != N_IDENT || arg->implicit_slice || arg->sym != bound_param) return false;
+        } else {
+            if (!is_pure_u8_target(arg)) return false;
+            if (!*target) *target = arg;
+            else if (!same_pure_u8_expr(*target, arg)) return false;
+        }
+        return analyze_u8_pred(ret->lhs, ps, target, cmp_count, depth + 1);
+    }
+    return false;
+}
+
+static bool eval_u8_pred(Node *n, uint8_t v) {
+    if (n->kind == N_UNARY && n->op == T_BANG) {
+        return !eval_u8_pred(n->lhs, v);
+    }
+    if (n->kind == N_BINARY && n->op == T_ANDAND) {
+        return eval_u8_pred(n->lhs, v) && eval_u8_pred(n->rhs, v);
+    }
+    if (n->kind == N_BINARY && n->op == T_OROR) {
+        return eval_u8_pred(n->lhs, v) || eval_u8_pred(n->rhs, v);
+    }
+    if (n->kind == N_BINARY) {
+        int64_t l = (n->lhs->is_const) ? (int64_t)n->lhs->cval : (int64_t)v;
+        int64_t r = (n->rhs->is_const) ? (int64_t)n->rhs->cval : (int64_t)v;
+        switch (n->op) {
+        case T_EQ: return l == r;
+        case T_NE: return l != r;
+        case T_LT: return l < r;
+        case T_LE: return l <= r;
+        case T_GT: return l > r;
+        case T_GE: return l >= r;
+        default: return false;
+        }
+    }
+    if (n->kind == N_CALL && n->sym && n->sym->decl && n->sym->decl->body) {
+        return eval_u8_pred(n->sym->decl->body->list.items[0]->lhs, v);
+    }
+    return false;
+}
+
+static bool match_u8_pred_lut(CG *cg, Node *n, Node **out_target, uint32_t *out_off) {
+    Node *target = NULL;
+    int cmp_count = 0;
+    if (!analyze_u8_pred(n, NULL, &target, &cmp_count, 0) || !target || cmp_count < 3) {
+        return false;
+    }
+    uint8_t lut[256];
+    for (int v = 0; v < 256; v++) {
+        lut[v] = eval_u8_pred(n, (uint8_t)v) ? 1 : 0;
+    }
+    *out_target = target;
+    *out_off = add_u8_lut(cg, lut);
+    return true;
+}
+
+static bool try_gen_u8_pred_lut_val(CG *cg, Node *n) {
+    Node *target = NULL;
+    uint32_t off = 0;
+    if (!match_u8_pred_lut(cg, n, &target, &off)) return false;
+    if (target->kind == N_IDENT && !target->implicit_slice && target->sym &&
+        !target->sym->is_const_alias && target->sym->hw_reg >= 0) {
+        x_lea_rip(RCX, SEC_RDATA, off);
+        x_load_sib_sized(RAX, RCX, target->sym->hw_reg, 1, 1, false);
+        return true;
+    }
+    gen_expr(cg, target);
+    x_lea_rip(RCX, SEC_RDATA, off);
+    x_load_sib_sized(RAX, RCX, RAX, 1, 1, false);
+    return true;
+}
+
+static bool try_gen_u8_pred_lut_jump(CG *cg, Node *n, int target_lbl, bool jump_if_true) {
+    Node *target = NULL;
+    uint32_t off = 0;
+    if (!match_u8_pred_lut(cg, n, &target, &off)) return false;
+    if (target->kind == N_IDENT && !target->implicit_slice && target->sym &&
+        !target->sym->is_const_alias && target->sym->hw_reg >= 0) {
+        x_lea_rip(RCX, SEC_RDATA, off);
+        x_cmp_sib_imm8(RCX, target->sym->hw_reg, 1, 0, 0);
+        x_jcc(jump_if_true ? CC_NE : CC_E, target_lbl);
+        return true;
+    }
+    gen_expr(cg, target);
+    x_lea_rip(RCX, SEC_RDATA, off);
+    x_cmp_sib_imm8(RCX, RAX, 1, 0, 0);
+    x_jcc(jump_if_true ? CC_NE : CC_E, target_lbl);
+    return true;
+}
+
+// Matches `(x >= lo && x <= hi)` (or strict variants, or 1-arg helper returning it)
+// where `lo <= hi`, `lo` fits negated in int32, and `hi - lo <= INT32_MAX`.
+static bool match_int_range_check(Node *n, Node **out_x, int64_t *out_lo, int64_t *out_hi) {
+    // Unwrap single-statement 1-arg predicate helper (e.g. `fmt_is_digit(c)`).
+    if (n->kind == N_CALL && n->sym && !n->sym->is_extern && n->sym->decl &&
+        n->sym->decl->body && n->sym->decl->body->kind == N_BLOCK &&
+        n->sym->decl->body->list.len == 1 && n->list.len == 1) {
+        Node *ret = n->sym->decl->body->list.items[0];
+        Symbol *ps = n->sym->decl->list.items[0]->sym;
+        if (ret && ret->kind == N_RETURN && ret->lhs && ps && ps->type && ps->type->kind == TY_INT) {
+            Node *inner_x = NULL;
+            int64_t lo = 0, hi = 0;
+            if (match_int_range_check(ret->lhs, &inner_x, &lo, &hi) &&
+                inner_x && inner_x->kind == N_IDENT && !inner_x->implicit_slice && inner_x->sym == ps) {
+                *out_x = n->list.items[0];
+                *out_lo = lo;
+                *out_hi = hi;
+                return true;
+            }
+        }
+        return false;
+    }
+    if (!n || n->kind != N_BINARY || n->op != T_ANDAND || !n->lhs || !n->rhs) return false;
+    if (n->lhs->kind != N_BINARY || n->rhs->kind != N_BINARY) return false;
+    Node *a = n->lhs, *b = n->rhs;
+    if (!a->lhs || !a->rhs || !b->lhs || !b->rhs) return false;
+    if (!a->lhs->type || a->lhs->type->kind != TY_INT || !b->lhs->type || b->lhs->type->kind != TY_INT) return false;
+    if (a->lhs->type->is_signed != b->lhs->type->is_signed) return false;
+
+    Node *ax = NULL, *bx = NULL;
+    int64_t lo = 0, hi = 0;
+    bool got_lo = false, got_hi = false;
+    Node *parts[2] = {a, b};
+    for (int k = 0; k < 2; k++) {
+        Node *p = parts[k];
+        TokKind op = p->op;
+        Node *vx = NULL;
+        int64_t c = 0;
+        if (p->rhs->is_const) {
+            vx = p->lhs; c = (int64_t)p->rhs->cval;
+        } else if (p->lhs->is_const) {
+            vx = p->rhs; c = (int64_t)p->lhs->cval;
+            if (op == T_LT) op = T_GT;
+            else if (op == T_LE) op = T_GE;
+            else if (op == T_GT) op = T_LT;
+            else if (op == T_GE) op = T_LE;
+        } else {
+            return false;
+        }
+        if (op == T_GE)      { if (got_lo) return false; lo = c;     got_lo = true; }
+        else if (op == T_GT) { if (got_lo || c == INT64_MAX) return false; lo = c + 1; got_lo = true; }
+        else if (op == T_LE) { if (got_hi) return false; hi = c;     got_hi = true; }
+        else if (op == T_LT) { if (got_hi || c == INT64_MIN) return false; hi = c - 1; got_hi = true; }
+        else return false;
+        if (k == 0) ax = vx; else bx = vx;
+    }
+    if (!got_lo || !got_hi || !ax || !bx) return false;
+    bool same = false;
+    if (ax->kind == N_IDENT && bx->kind == N_IDENT && !ax->implicit_slice && !bx->implicit_slice &&
+        ax->sym && ax->sym == bx->sym) {
+        same = true;
+    } else if (same_pure_u8_expr(ax, bx)) {
+        same = true;
+    }
+    if (!same) return false;
+    if (lo > hi) return false;
+    uint64_t span = (uint64_t)hi - (uint64_t)lo;
+    if (span > (uint64_t)INT32_MAX) return false;
+    if (-lo < INT32_MIN || -lo > INT32_MAX) return false;
+    *out_x = ax;
+    *out_lo = lo;
+    *out_hi = hi;
+    return true;
+}
+
 // Emits a fused conditional jump to `target` when `cond` evaluates to `jump_if_true`.
 static void gen_cond_jump(CG *cg, Node *cond, int target, bool jump_if_true) {
     if (cond->kind == N_UNARY && cond->op == T_BANG) {
         gen_cond_jump(cg, cond->lhs, target, !jump_if_true);
         return;
+    }
+    if (try_gen_u8_pred_lut_jump(cg, cond, target, jump_if_true)) {
+        return;
+    }
+    {
+        Node *rx = NULL;
+        int64_t lo = 0, hi = 0;
+        if (match_int_range_check(cond, &rx, &lo, &hi)) {
+            int r = RAX;
+            if (rx->kind == N_IDENT && !rx->implicit_slice && rx->sym &&
+                !rx->sym->is_const_alias && rx->sym->hw_reg >= 0) {
+                r = rx->sym->hw_reg;
+            } else {
+                gen_expr(cg, rx);
+            }
+            if (lo == 0) {
+                x_alu_ri(ALU_CMP, 1, r, (int32_t)hi);
+            } else {
+                x_lea(RAX, r, (int32_t)(-lo));
+                x_alu_ri(ALU_CMP, 1, RAX, (int32_t)(hi - lo));
+            }
+            x_jcc(jump_if_true ? CC_BE : CC_A, target);
+            return;
+        }
     }
     if (cond->kind == N_BINARY && cond->op == T_ANDAND) {
         if (!jump_if_true) {
@@ -2446,21 +3377,37 @@ static void gen_cond_jump(CG *cg, Node *cond, int target, bool jump_if_true) {
         }
         return;
     }
+    if (cond->kind == N_BINARY && cond->lhs->type == &ty_str &&
+        (cond->op == T_EQ || cond->op == T_NE)) {
+        Node *dyn = NULL, *lit = NULL;
+        if (cond->rhs->kind == N_STR && cond->rhs->str_len <= 8)      { dyn = cond->lhs; lit = cond->rhs; }
+        else if (cond->lhs->kind == N_STR && cond->lhs->str_len <= 8) { dyn = cond->rhs; lit = cond->lhs; }
+        if (dyn && lit) {
+            gen_expr(cg, dyn); // RAX = ptr, RDX = len
+            x_mov_rr(1, R10, RAX);
+            x_mov_rr(1, R11, RDX);
+            bool want_eq = (cond->op == T_EQ) ? jump_if_true : !jump_if_true;
+            emit_str_lit_cmp_jump(R10, R11, lit->str, lit->str_len, target, want_eq, false);
+            return;
+        }
+    }
     if (cond->kind == N_BINARY && cond->lhs->type->kind == TY_FLOAT &&
         (cond->op == T_LT || cond->op == T_LE || cond->op == T_GT || cond->op == T_GE)) {
         uint64_t fbits = 0;
         bool rhs_xmm = is_direct_xmm_reg(cond->rhs);
-        bool rhs_const_gt = (cond->op == T_GT || cond->op == T_GE) && is_direct_xmm_const(cond->rhs, &fbits);
-        if (can_eval_xmm(cond->lhs, 0) &&
-            (rhs_xmm || rhs_const_gt || can_eval_xmm(cond->rhs, 1))) {
+        bool rhs_const = is_direct_xmm_const(cond->rhs, &fbits);
+        int rhs_hoisted = rhs_const ? find_hoisted_fconst(cg, fbits) : -1;
+        bool rhs_const_gt = (cond->op == T_GT || cond->op == T_GE) && rhs_const;
+        if (can_eval_xmm(cg, cond->lhs, 0) &&
+            (rhs_xmm || rhs_hoisted >= 0 || rhs_const_gt || can_eval_xmm(cg, cond->rhs, 1))) {
             int lx = 0;
             if (is_direct_xmm_reg(cond->lhs)) {
                 lx = cond->lhs->sym->xmm_reg;
             } else {
                 gen_float_xmm(cg, cond->lhs, 0);
             }
-            if (rhs_xmm) {
-                int rx = cond->rhs->sym->xmm_reg;
+            if (rhs_xmm || rhs_hoisted >= 0) {
+                int rx = rhs_xmm ? cond->rhs->sym->xmm_reg : rhs_hoisted;
                 if (cond->op == T_GT) {
                     x_ucomisd(lx, rx);
                     x_jcc(jump_if_true ? CC_A : CC_BE, target);
@@ -2524,10 +3471,29 @@ static void gen_cond_jump(CG *cg, Node *cond, int target, bool jump_if_true) {
         Symbol *lhs_orig = (lhs_in_reg && cond->lhs->sym->alias_of) ? cond->lhs->sym->alias_of : (lhs_in_reg ? cond->lhs->sym : NULL);
         Symbol *rhs_orig = (rhs_in_reg && cond->rhs->sym->alias_of) ? cond->rhs->sym->alias_of : (rhs_in_reg ? cond->rhs->sym : NULL);
 
+        MemOp lmop, rmop;
+        bool lhs_mem = (!lhs_in_reg && match_fast_mem_op(cg, cond->lhs, &lmop) && lmop.size == 8);
+        bool rhs_mem = (!rhs_in_reg && match_fast_mem_op(cg, cond->rhs, &rmop) && rmop.size == 8);
+
         if (lhs_in_reg && fits_imm32(cond->rhs, &imm32)) {
-            x_alu_ri(ALU_CMP, 1, cond->lhs->sym->hw_reg, imm32);
+            if (imm32 == 0) x_test_rr(1, cond->lhs->sym->hw_reg, cond->lhs->sym->hw_reg);
+            else            x_alu_ri(ALU_CMP, 1, cond->lhs->sym->hw_reg, imm32);
         } else if (lhs_in_reg && rhs_in_reg) {
             x_alu_rr(ALU_CMP, 1, cond->lhs->sym->hw_reg, cond->rhs->sym->hw_reg);
+        } else if (lhs_in_reg && rhs_mem && mem_op_independent_of(rmop, cond->lhs)) {
+            if (rmop.is_sib) x_alu_rm_sib_disp(ALU_CMP, 1, cond->lhs->sym->hw_reg, rmop.base, rmop.index, rmop.scale, rmop.disp);
+            else             x_alu_rm(ALU_CMP, 1, cond->lhs->sym->hw_reg, rmop.base, rmop.disp);
+        } else if (rhs_in_reg && lhs_mem && mem_op_independent_of(lmop, cond->rhs)) {
+            if (lmop.is_sib) x_alu_mr_sib_disp(ALU_CMP, 1, lmop.base, lmop.index, lmop.scale, lmop.disp, cond->rhs->sym->hw_reg);
+            else             x_alu_mr(ALU_CMP, 1, lmop.base, lmop.disp, cond->rhs->sym->hw_reg);
+        } else if (lhs_mem && fits_imm32(cond->rhs, &imm32)) {
+            if (lmop.is_sib) x_alu_mi_sib_disp(ALU_CMP, 1, lmop.base, lmop.index, lmop.scale, lmop.disp, imm32);
+            else             x_alu_mi(ALU_CMP, 1, lmop.base, lmop.disp, imm32);
+        } else if (lhs_mem && rhs_mem && mem_op_independent_of(rmop, cond->lhs)) {
+            if (lmop.is_sib) x_load_sib_disp_sized(RAX, lmop.base, lmop.index, lmop.scale, lmop.disp, 8, lmop.is_signed);
+            else             x_load_sized(RAX, lmop.base, lmop.disp, 8, lmop.is_signed);
+            if (rmop.is_sib) x_alu_rm_sib_disp(ALU_CMP, 1, RAX, rmop.base, rmop.index, rmop.scale, rmop.disp);
+            else             x_alu_rm(ALU_CMP, 1, RAX, rmop.base, rmop.disp);
         } else if (lhs_in_reg && is_simple_expr(cond->rhs)) {
             gen_simple_into_reg(cond->rhs, RCX);
             x_alu_rr(ALU_CMP, 1, cond->lhs->sym->hw_reg, RCX);
@@ -2543,7 +3509,8 @@ static void gen_cond_jump(CG *cg, Node *cond, int target, bool jump_if_true) {
             x_alu_rr(ALU_CMP, 1, RAX, cond->rhs->sym->hw_reg);
         } else if (fits_imm32(cond->rhs, &imm32)) {
             gen_expr(cg, cond->lhs);
-            x_alu_ri(ALU_CMP, 1, RAX, imm32);
+            if (imm32 == 0) x_test_rr(1, RAX, RAX);
+            else            x_alu_ri(ALU_CMP, 1, RAX, imm32);
         } else if (is_simple_expr(cond->rhs)) {
             gen_expr(cg, cond->lhs);
             gen_simple_into_reg(cond->rhs, RCX);
@@ -2670,9 +3637,10 @@ static bool collect_unroll_terms(Node *t, int sign, Symbol *idx_sym, Symbol *acc
     return true;
 }
 
-// Emits an 8x unrolled inner loop with 4 parallel accumulators (RAX, RCX, RDX, R8)
-// for `--release` forward unit-step range loops whose body is a single `acc += ... + base[i] * C`.
-// Always leaves remaining 0..7 elements for the caller's scalar loop (or branches to `l_brk` if 0).
+// Emits a SIMD vectorized inner loop (AVX2 16x i64/iter with runtime CPUID check,
+// SSE2 8x i64/iter fallback) for `--release` forward unit-step range loops whose body
+// is `acc += ... + base[i] * C`. Loop-invariant terms are hoisted completely outside
+// the inner loop. Always leaves remaining 0..15/0..7 elements for the scalar loop.
 static bool try_gen_unrolled_slice_sum_loop(CG *cg, Node *n, bool hi_imm, int32_t end_imm,
                                             int fixed_end_reg, int32_t end_disp,
                                             int l_cond, int l_brk) {
@@ -2722,18 +3690,119 @@ static bool try_gen_unrolled_slice_sum_loop(CG *cg, Node *n, bool hi_imm, int32_
     int r_i = idx_sym->hw_reg;
     int r_acc = acc_sym->hw_reg;
 
-    if (hi_imm)                 x_mov_ri(R11, (uint64_t)(int64_t)end_imm);
+    if (hi_imm)                  x_mov_ri(R11, (uint64_t)(int64_t)end_imm);
     else if (fixed_end_reg >= 0) x_mov_rr(1, R11, fixed_end_reg);
-    else                        x_load(R11, RBP, end_disp);
+    else                         x_load(R11, RBP, end_disp);
 
-    x_alu_rr(ALU_SUB, 1, R11, r_i);
-    x_shift_imm(5, 1, R11, 3); // R11 = trip_count / 8
-    x_test_rr(1, R11, R11);
-    x_jcc(CC_E, l_cond);
+    x_alu_rr(ALU_SUB, 1, R11, r_i); // R11 = trip_count
+    x_alu_ri(ALU_CMP, 1, R11, 8);
+    x_jcc(CC_B, l_cond);
 
-    bool has_inv = (p.inv_count > 0);
-    if (has_inv) {
-        x_push(R11);
+    // Load base pointer into breg, then compute R9 = &base[r_i].
+    int breg = R9;
+    if ((bt->kind == TY_SLICE || bt->kind == TY_PTR) && base_sym->hw_reg >= 0) {
+        breg = base_sym->hw_reg;
+    } else if (bt->kind == TY_SLICE) {
+        x_load(R9, RBP, slot_disp(base_sym->slot));
+    } else if (bt->kind == TY_ARRAY) {
+        if (base_sym->is_global)             x_lea_rip(R9, SEC_DATA, base_sym->data_off);
+        else if (base_sym->kind == SYM_PARAM) x_load(R9, RBP, slot_disp(base_sym->slot));
+        else                                 x_lea(R9, RBP, slot_disp(base_sym->slot));
+    } else {
+        load_var(base_sym, R9);
+    }
+    x_lea_sib(R9, breg, r_i, 8);
+
+    int l_sse2 = x_label();
+    int l_vec_done = x_label();
+
+    // Runtime CPUID dispatch: AVX2 16x i64/iter (128 bytes/iter) vs SSE2 8x i64/iter (64 bytes/iter).
+    x_test_rip8(SEC_DATA, cg->avx2_flag_off, 1);
+    x_jcc(CC_E, l_sse2);
+    x_mov_rr(1, R10, R11);
+    x_shift_imm(5, 1, R10, 4); // R10 = trip_count / 16
+    x_test_rr(1, R10, R10);
+    x_jcc(CC_E, l_sse2);
+
+    x_vpxor_y(0, 0, 0);
+    x_vpxor_y(1, 1, 1);
+    x_vpxor_y(2, 2, 2);
+    x_vpxor_y(3, 3, 3);
+    int l_avx2 = x_label();
+    x_align_loop(16);
+    x_bind(l_avx2);
+    x_vpaddq_ym(0, 0, R9, 0);
+    x_vpaddq_ym(1, 1, R9, 32);
+    x_vpaddq_ym(2, 2, R9, 64);
+    x_vpaddq_ym(3, 3, R9, 96);
+    x_alu_ri(ALU_ADD, 1, R9, 128);
+    x_alu_ri(ALU_SUB, 1, R10, 1);
+    x_jcc(CC_NE, l_avx2);
+
+    x_vpaddq_y(0, 0, 1);
+    x_vpaddq_y(2, 2, 3);
+    x_vpaddq_y(0, 0, 2);
+    x_vextracti128(1, 0, 1);
+    x_paddq(0, 1);
+    x_pshufd(1, 0, 0xEE);
+    x_paddq(0, 1);
+    x_movq_gpr_xmm(RAX, 0);
+    x_vzeroupper();
+    x_mov_rr(1, R10, R11);
+    x_alu_ri(ALU_AND, 1, R10, -16); // R10 = processed elements
+    x_alu_rr(ALU_ADD, 1, r_i, R10);
+    x_jmp(l_vec_done);
+
+    // SSE2 fallback: 8x i64/iter (64 bytes/iter) using volatile XMM0..XMM5.
+    x_bind(l_sse2);
+    x_mov_rr(1, R10, R11);
+    x_shift_imm(5, 1, R10, 3); // R10 = trip_count / 8
+    x_pxor(0, 0);
+    x_pxor(1, 1);
+    x_pxor(2, 2);
+    x_pxor(3, 3);
+    int l_sse2_loop = x_label();
+    x_align_loop(16);
+    x_bind(l_sse2_loop);
+    x_movdqu_load(4, R9, 0);
+    x_paddq(0, 4);
+    x_movdqu_load(5, R9, 16);
+    x_paddq(1, 5);
+    x_movdqu_load(4, R9, 32);
+    x_paddq(2, 4);
+    x_movdqu_load(5, R9, 48);
+    x_paddq(3, 5);
+    x_alu_ri(ALU_ADD, 1, R9, 64);
+    x_alu_ri(ALU_SUB, 1, R10, 1);
+    x_jcc(CC_NE, l_sse2_loop);
+
+    x_paddq(0, 1);
+    x_paddq(2, 3);
+    x_paddq(0, 2);
+    x_pshufd(1, 0, 0xEE);
+    x_paddq(0, 1);
+    x_movq_gpr_xmm(RAX, 0);
+    x_mov_rr(1, R10, R11);
+    x_alu_ri(ALU_AND, 1, R10, -8); // R10 = processed elements
+    x_alu_rr(ALU_ADD, 1, r_i, R10);
+
+    x_bind(l_vec_done);
+    if (p.mem_shift > 0) {
+        x_shift_imm(4, 1, RAX, (uint8_t)p.mem_shift);
+    } else if (p.mem_mul != 1) {
+        if (p.mem_mul > 0 && (p.mem_mul & (p.mem_mul - 1)) == 0) {
+            int k = 0;
+            while ((1LL << k) < p.mem_mul) k++;
+            x_shift_imm(4, 1, RAX, (uint8_t)k);
+        } else {
+            x_imul_rri(1, RAX, RAX, (int32_t)p.mem_mul);
+        }
+    }
+    x_alu_rr(p.mem_neg ? ALU_SUB : ALU_ADD, 1, r_acc, RAX);
+
+    // Add hoisted loop-invariant term ONCE: `r_acc += inv * vec_elems`.
+    if (p.inv_count > 0) {
+        x_push(R10);
         gen_expr(cg, p.inv[0]);
         if (p.inv_sign[0] < 0) x_f7(3, 1, RAX);
         for (int k = 1; k < p.inv_count; k++) {
@@ -2746,50 +3815,1642 @@ static bool try_gen_unrolled_slice_sum_loop(CG *cg, Node *n, bool hi_imm, int32_
             else                   x_alu_rr(ALU_ADD, 1, sreg, RAX);
             x_mov_rr(1, RAX, sreg);
         }
-        x_shift_imm(4, 1, RAX, 3); // inv * 8 per chunk
-        x_mov_rr(1, R10, RAX);
-        x_pop(R11);
+        x_pop(R10);
+        x_imul_rr(1, RAX, R10);
+        x_alu_rr(ALU_ADD, 1, r_acc, RAX);
     }
 
-    int breg = R9;
-    if ((bt->kind == TY_SLICE || bt->kind == TY_PTR) && base_sym->hw_reg >= 0) {
-        breg = base_sym->hw_reg;
-    } else if (bt->kind == TY_SLICE) {
-        x_load(R9, RBP, slot_disp(base_sym->slot));
-    } else if (bt->kind == TY_ARRAY) {
-        if (base_sym->is_global)      x_lea_rip(R9, SEC_DATA, base_sym->data_off);
-        else if (base_sym->kind == SYM_PARAM) x_load(R9, RBP, slot_disp(base_sym->slot));
-        else                          x_lea(R9, RBP, slot_disp(base_sym->slot));
+    if (hi_imm)                  x_alu_ri(ALU_CMP, 1, r_i, end_imm);
+    else if (fixed_end_reg >= 0) x_alu_rr(ALU_CMP, 1, r_i, fixed_end_reg);
+    else                         x_alu_rm(ALU_CMP, 1, r_i, RBP, end_disp);
+    x_jcc(CC_E, l_brk);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Unified SSE2/AVX2 Arithmetic & Inlined-Function Reduction Loop Vectorizer
+// ---------------------------------------------------------------------------
+
+typedef enum {
+    VK_IND,      // induction variable vector [i, i+1, ...]
+    VK_CONST,    // 64-bit constant cval
+    VK_INV,      // loop-invariant scalar AST Node* expr
+    VK_ADD, VK_SUB, VK_AND, VK_OR, VK_XOR,
+    VK_SHL,      // lhs << cval
+    VK_SRL,      // logical lhs >> cval
+    VK_MIN_S64,  // signed 64-bit min(lhs, rhs)
+    VK_MAX_S64,  // signed 64-bit max(lhs, rhs)
+    VK_MIN_U15,  // fast 1-insn min when both proven in [0, 32767]
+    VK_MAX_U15   // fast 1-insn max when both proven in [0, 32767]
+} VKind;
+
+typedef struct {
+    VKind kind;
+    int lhs, rhs;
+    int64_t cval;
+    Node *inv_node;
+    bool nonneg;
+    uint64_t max_val;
+    int use_count;
+} VNode;
+
+typedef struct {
+    Symbol *sym;
+    int vid;     // >= 0: bound to VGraph node; -2: bound to accumulator `acc`
+} VBinding;
+
+typedef struct {
+    VNode nodes[64];
+    int n_nodes;
+    VBinding binds[32];
+    int n_binds;
+    Symbol *idx_sym;
+    Symbol *acc_sym;
+    bool idx_nonneg;
+    bool has_s64_minmax;
+} VGraph;
+
+static int vg_add(VGraph *g, VKind kind, int lhs, int rhs, int64_t cval, Node *inv_node) {
+    // Deduplicate constants & induction variable.
+    if (kind == VK_IND) {
+        for (int i = 0; i < g->n_nodes; i++) {
+            if (g->nodes[i].kind == VK_IND) return i;
+        }
+    } else if (kind == VK_CONST) {
+        for (int i = 0; i < g->n_nodes; i++) {
+            if (g->nodes[i].kind == VK_CONST && g->nodes[i].cval == cval) return i;
+        }
+    }
+    if (g->n_nodes >= 64) return -1;
+    VNode vn = {0};
+    vn.kind = kind;
+    vn.lhs = lhs;
+    vn.rhs = rhs;
+    vn.cval = cval;
+    vn.inv_node = inv_node;
+    vn.max_val = UINT64_MAX;
+    if (kind == VK_IND) {
+        vn.nonneg = g->idx_nonneg;
+    } else if (kind == VK_CONST) {
+        vn.nonneg = (cval >= 0);
+        if (cval >= 0) vn.max_val = (uint64_t)cval;
+    } else if (kind == VK_AND) {
+        if (g->nodes[lhs].nonneg || g->nodes[rhs].nonneg) {
+            vn.nonneg = true;
+            uint64_t ma = g->nodes[lhs].nonneg ? g->nodes[lhs].max_val : UINT64_MAX;
+            uint64_t mb = g->nodes[rhs].nonneg ? g->nodes[rhs].max_val : UINT64_MAX;
+            vn.max_val = ma < mb ? ma : mb;
+        }
+    } else if (kind == VK_SRL) {
+        vn.nonneg = true;
+        if (g->nodes[lhs].nonneg) vn.max_val = g->nodes[lhs].max_val >> cval;
+    } else if (kind == VK_MIN_S64 || kind == VK_MAX_S64) {
+        bool u15 = g->nodes[lhs].nonneg && g->nodes[rhs].nonneg &&
+                   g->nodes[lhs].max_val <= 32767 && g->nodes[rhs].max_val <= 32767;
+        if (u15) {
+            vn.kind = (kind == VK_MIN_S64) ? VK_MIN_U15 : VK_MAX_U15;
+            vn.nonneg = true;
+            uint64_t ma = g->nodes[lhs].max_val, mb = g->nodes[rhs].max_val;
+            vn.max_val = (kind == VK_MIN_S64) ? (ma < mb ? ma : mb) : (ma > mb ? ma : mb);
+        } else {
+            g->has_s64_minmax = true;
+        }
+    }
+    int id = g->n_nodes++;
+    g->nodes[id] = vn;
+    return id;
+}
+
+static int vg_lookup(VGraph *g, Symbol *s) {
+    for (int i = g->n_binds - 1; i >= 0; i--) {
+        if (g->binds[i].sym == s) return g->binds[i].vid;
+    }
+    return -1;
+}
+
+static bool vg_bind(VGraph *g, Symbol *s, int vid) {
+    if (g->n_binds >= 32) return false;
+    g->binds[g->n_binds].sym = s;
+    g->binds[g->n_binds].vid = vid;
+    g->n_binds++;
+    return true;
+}
+
+static int vg_lower_expr(CG *cg, VGraph *g, Node *n, int depth);
+
+// Lowers a branchless clamp/min/max function body (`if x < lo { return lo } ... return x`)
+// into `VK_MIN_S64` / `VK_MAX_S64` nodes (auto-upgraded to `U15` when range fits [0, 32767]).
+static int vg_lower_clamp_chain(CG *cg, VGraph *g, Node *body, int depth) {
+    if (!body || body->kind != N_BLOCK || body->list.len < 2 || body->list.len > 3) return -1;
+    Node *last = body->list.items[body->list.len - 1];
+    if (!last || last->kind != N_RETURN || !last->lhs) return -1;
+    int cur = vg_lower_expr(cg, g, last->lhs, depth);
+    if (cur < 0) return -1;
+
+    // Extract 1 or 2 `if x < lo { return lo }` / `if x > hi { return hi }` guards.
+    typedef struct { TokKind op; int lhs_id; int val_id; } Guard;
+    Guard guards[2];
+    int ng = body->list.len - 1;
+    for (int i = 0; i < ng; i++) {
+        Node *st = body->list.items[i];
+        if (!st || st->kind != N_IF || st->els || !st->body || st->body->kind != N_BLOCK ||
+            st->body->list.len != 1) return -1;
+        Node *ret = st->body->list.items[0];
+        if (!ret || ret->kind != N_RETURN || !ret->lhs) return -1;
+        Node *cond = st->cond;
+        if (!cond || cond->kind != N_BINARY || !cond->lhs || !cond->rhs ||
+            !cond->lhs->type || cond->lhs->type->kind != TY_INT || cond->lhs->type->size != 8 ||
+            !cond->lhs->type->is_signed) return -1;
+        if (cond->op != T_LT && cond->op != T_LE && cond->op != T_GT && cond->op != T_GE) return -1;
+        int lid = vg_lower_expr(cg, g, cond->lhs, depth);
+        int rid = vg_lower_expr(cg, g, cond->rhs, depth);
+        int vid = vg_lower_expr(cg, g, ret->lhs, depth);
+        if (lid < 0 || rid < 0 || vid < 0 || lid != cur || rid != vid) return -1;
+        guards[i] = (Guard){cond->op, lid, vid};
+    }
+
+    if (ng == 1) {
+        if (guards[0].op == T_LT || guards[0].op == T_LE) return vg_add(g, VK_MAX_S64, cur, guards[0].val_id, 0, NULL);
+        return vg_add(g, VK_MIN_S64, cur, guards[0].val_id, 0, NULL);
+    }
+    // Two-guard clamp: require opposite directions and constant bounds with lo <= hi.
+    bool g0_lo = (guards[0].op == T_LT || guards[0].op == T_LE);
+    bool g1_lo = (guards[1].op == T_LT || guards[1].op == T_LE);
+    if (g0_lo == g1_lo) return -1;
+    int lo_id = g0_lo ? guards[0].val_id : guards[1].val_id;
+    int hi_id = g0_lo ? guards[1].val_id : guards[0].val_id;
+    if (g->nodes[lo_id].kind != VK_CONST || g->nodes[hi_id].kind != VK_CONST) return -1;
+    if (g->nodes[lo_id].cval > g->nodes[hi_id].cval) return -1;
+    int t = vg_add(g, VK_MIN_S64, cur, hi_id, 0, NULL);
+    if (t < 0) return -1;
+    return vg_add(g, VK_MAX_S64, t, lo_id, 0, NULL);
+}
+
+static int vg_lower_expr(CG *cg, VGraph *g, Node *n, int depth) {
+    if (!n || depth > 4 || !n->type || n->type->kind != TY_INT || n->type->size != 8) return -1;
+    if (n->is_const) {
+        return vg_add(g, VK_CONST, -1, -1, (int64_t)n->cval, NULL);
+    }
+    switch (n->kind) {
+    case N_INT:
+        return vg_add(g, VK_CONST, -1, -1, (int64_t)n->cval, NULL);
+    case N_IDENT: {
+        if (n->implicit_slice || !n->sym) return -1;
+        if (n->sym->is_const_alias) {
+            return vg_add(g, VK_CONST, -1, -1, (int64_t)n->sym->cval, NULL);
+        }
+        int bound = vg_lookup(g, n->sym);
+        if (bound >= 0) return bound;
+        if (bound == -2) return -1; // unexpected acc inside sub-expression
+        if (n->sym == g->idx_sym) return vg_add(g, VK_IND, -1, -1, 0, NULL);
+        if (n->sym == g->acc_sym || (g->acc_sym->alias_of && n->sym == g->acc_sym->alias_of)) return -1;
+        if (is_call_free_expr(n, true)) {
+            return vg_add(g, VK_INV, -1, -1, 0, n);
+        }
+        return -1;
+    }
+    case N_BINARY: {
+        int l = vg_lower_expr(cg, g, n->lhs, depth);
+        if (l < 0) return -1;
+        if (n->op == T_SHL && n->rhs && n->rhs->is_const && n->rhs->cval >= 0 && n->rhs->cval < 64) {
+            if (n->rhs->cval == 0) return l;
+            return vg_add(g, VK_SHL, l, -1, (int64_t)n->rhs->cval, NULL);
+        }
+        if (n->op == T_SHR && n->rhs && n->rhs->is_const && n->rhs->cval >= 0 && n->rhs->cval < 64 &&
+            (!n->type->is_signed || g->nodes[l].nonneg)) {
+            if (n->rhs->cval == 0) return l;
+            return vg_add(g, VK_SRL, l, -1, (int64_t)n->rhs->cval, NULL);
+        }
+        if ((n->op == T_STAR || n->op == T_STARW) && n->rhs && n->rhs->is_const) {
+            int64_t c = (int64_t)n->rhs->cval;
+            if (c == 1) return l;
+            if (c > 0 && (c & (c - 1)) == 0) {
+                int k = 0;
+                while ((1LL << k) < c) k++;
+                return vg_add(g, VK_SHL, l, -1, k, NULL);
+            }
+            if (c == 3 || c == 5 || c == 9) {
+                int sh = (c == 3) ? 1 : (c == 5) ? 2 : 3;
+                int s = vg_add(g, VK_SHL, l, -1, sh, NULL);
+                return s < 0 ? -1 : vg_add(g, VK_ADD, s, l, 0, NULL);
+            }
+            return -1;
+        }
+        if ((n->op == T_SLASH || n->op == T_PERCENT) && n->rhs && n->rhs->is_const) {
+            int64_t c = (int64_t)n->rhs->cval;
+            if (c > 0 && (c & (c - 1)) == 0 && (!n->type->is_signed || g->nodes[l].nonneg)) {
+                if (c == 1) return (n->op == T_SLASH) ? l : vg_add(g, VK_CONST, -1, -1, 0, NULL);
+                if (n->op == T_SLASH) {
+                    int k = 0;
+                    while ((1LL << k) < c) k++;
+                    return vg_add(g, VK_SRL, l, -1, k, NULL);
+                }
+                int m = vg_add(g, VK_CONST, -1, -1, c - 1, NULL);
+                return m < 0 ? -1 : vg_add(g, VK_AND, l, m, 0, NULL);
+            }
+            return -1;
+        }
+        int r = vg_lower_expr(cg, g, n->rhs, depth);
+        if (r < 0) return -1;
+        switch (n->op) {
+        case T_PLUS:  case T_PLUSW:  return vg_add(g, VK_ADD, l, r, 0, NULL);
+        case T_MINUS: case T_MINUSW: return vg_add(g, VK_SUB, l, r, 0, NULL);
+        case T_AMP:   return vg_add(g, VK_AND, l, r, 0, NULL);
+        case T_PIPE:  return vg_add(g, VK_OR,  l, r, 0, NULL);
+        case T_CARET: return vg_add(g, VK_XOR, l, r, 0, NULL);
+        default: return -1;
+        }
+    }
+    case N_CALL: {
+        if (depth >= 3 || !n->sym || n->sym->is_extern || !n->sym->decl || !n->sym->decl->body) return -1;
+        Node *callee = n->sym->decl;
+        if (callee->list.len != n->list.len) return -1;
+        int arg_ids[8];
+        if (n->list.len > 8) return -1;
+        for (int i = 0; i < n->list.len; i++) {
+            arg_ids[i] = vg_lower_expr(cg, g, n->list.items[i], depth + 1);
+            if (arg_ids[i] < 0) return -1;
+        }
+        int saved_binds = g->n_binds;
+        for (int i = 0; i < n->list.len; i++) {
+            Symbol *ps = callee->list.items[i]->sym;
+            if (!ps || node_modifies_or_addrs_sym(callee->body, ps)) { g->n_binds = saved_binds; return -1; }
+            if (!vg_bind(g, ps, arg_ids[i])) { g->n_binds = saved_binds; return -1; }
+        }
+        int res = -1;
+        if (callee->body->list.len == 1 && callee->body->list.items[0]->kind == N_RETURN &&
+            callee->body->list.items[0]->lhs) {
+            res = vg_lower_expr(cg, g, callee->body->list.items[0]->lhs, depth + 1);
+        } else {
+            res = vg_lower_clamp_chain(cg, g, callee->body, depth + 1);
+        }
+        g->n_binds = saved_binds;
+        return res;
+    }
+    default:
+        return -1;
+    }
+}
+
+// Extracts `delta` from an additive chain containing `acc` exactly once (`acc + delta`).
+static bool vg_extract_acc_delta(CG *cg, VGraph *g, Node *n, int depth, int *out_delta, bool *found_acc) {
+    if (!n || !n->type || n->type->kind != TY_INT || n->type->size != 8) return false;
+    if (n->kind == N_IDENT && !n->implicit_slice && n->sym) {
+        if (n->sym == g->acc_sym || vg_lookup(g, n->sym) == -2) {
+            if (*found_acc) return false;
+            *found_acc = true;
+            *out_delta = -1; // identity 0
+            return true;
+        }
+    }
+    if (n->kind == N_BINARY && (n->op == T_PLUS || n->op == T_PLUSW || n->op == T_MINUS || n->op == T_MINUSW)) {
+        bool fl = false, fr = false;
+        int dl = -1, dr = -1;
+        if (vg_extract_acc_delta(cg, g, n->lhs, depth, &dl, &fl) && fl) {
+            int rv = vg_lower_expr(cg, g, n->rhs, depth);
+            if (rv < 0) return false;
+            *found_acc = true;
+            if (dl < 0) {
+                if (n->op == T_PLUS || n->op == T_PLUSW) {
+                    *out_delta = rv;
+                } else {
+                    int z = vg_add(g, VK_CONST, -1, -1, 0, NULL);
+                    *out_delta = z < 0 ? -1 : vg_add(g, VK_SUB, z, rv, 0, NULL);
+                }
+            } else {
+                *out_delta = vg_add(g, (n->op == T_PLUS || n->op == T_PLUSW) ? VK_ADD : VK_SUB, dl, rv, 0, NULL);
+            }
+            return *out_delta >= 0;
+        }
+        if ((n->op == T_PLUS || n->op == T_PLUSW) &&
+            vg_extract_acc_delta(cg, g, n->rhs, depth, &dr, &fr) && fr) {
+            int lv = vg_lower_expr(cg, g, n->lhs, depth);
+            if (lv < 0) return false;
+            *found_acc = true;
+            *out_delta = (dr < 0) ? lv : vg_add(g, VK_ADD, lv, dr, 0, NULL);
+            return *out_delta >= 0;
+        }
+    }
+    return false;
+}
+
+static bool vg_lower_block_to_delta(CG *cg, VGraph *g, Node *body, int depth, int *out_delta, bool *out_neg) {
+    if (!body || body->kind != N_BLOCK || body->list.len == 0 || body->list.len > 6) return false;
+    int saved_binds = g->n_binds;
+    for (int i = 0; i < body->list.len - 1; i++) {
+        Node *st = body->list.items[i];
+        if (!st || st->kind != N_VAR || !st->sym || !st->rhs) { g->n_binds = saved_binds; return false; }
+        if (st->sym->addr_taken || node_modifies_or_addrs_sym(body, st->sym)) { g->n_binds = saved_binds; return false; }
+        int vid = vg_lower_expr(cg, g, st->rhs, depth);
+        if (vid < 0 || !vg_bind(g, st->sym, vid)) { g->n_binds = saved_binds; return false; }
+    }
+    Node *last = body->list.items[body->list.len - 1];
+    if (depth == 0) {
+        if (!last || last->kind != N_ASSIGN || last->lhs || last->sym != g->acc_sym) {
+            g->n_binds = saved_binds;
+            return false;
+        }
+        if (last->op == T_PLUS_ASSIGN || last->op == T_MINUS_ASSIGN) {
+            int d = vg_lower_expr(cg, g, last->rhs, depth);
+            g->n_binds = saved_binds;
+            if (d < 0) return false;
+            *out_delta = d;
+            *out_neg = (last->op == T_MINUS_ASSIGN);
+            return true;
+        }
+        if (last->op == T_ASSIGN) {
+            // Direct `acc = acc + expr` or `acc = mix_step(acc, i)`.
+            if (last->rhs && last->rhs->kind == N_CALL && last->rhs->sym &&
+                !last->rhs->sym->is_extern && last->rhs->sym->decl && last->rhs->sym->decl->body) {
+                Node *call = last->rhs;
+                Node *callee = call->sym->decl;
+                if (callee->list.len == call->list.len && call->list.len <= 8) {
+                    int arg_ids[8];
+                    bool ok = true;
+                    for (int i = 0; i < call->list.len; i++) {
+                        Node *a = call->list.items[i];
+                        if (a->kind == N_IDENT && !a->implicit_slice && a->sym == g->acc_sym) {
+                            arg_ids[i] = -2;
+                        } else {
+                            arg_ids[i] = vg_lower_expr(cg, g, a, depth + 1);
+                            if (arg_ids[i] < 0) { ok = false; break; }
+                        }
+                    }
+                    if (ok) {
+                        int sb2 = g->n_binds;
+                        for (int i = 0; i < call->list.len && ok; i++) {
+                            Symbol *ps = callee->list.items[i]->sym;
+                            if (!ps || node_modifies_or_addrs_sym(callee->body, ps) || !vg_bind(g, ps, arg_ids[i])) {
+                                ok = false;
+                            }
+                        }
+                        if (ok && vg_lower_block_to_delta(cg, g, callee->body, depth + 1, out_delta, out_neg)) {
+                            g->n_binds = saved_binds;
+                            return true;
+                        }
+                        g->n_binds = sb2;
+                    }
+                }
+            }
+            bool found = false;
+            int d = -1;
+            if (vg_extract_acc_delta(cg, g, last->rhs, depth, &d, &found) && found && d >= 0) {
+                g->n_binds = saved_binds;
+                *out_delta = d;
+                *out_neg = false;
+                return true;
+            }
+        }
+        g->n_binds = saved_binds;
+        return false;
+    }
+    // Inside inlined callee (`depth > 0`): last stmt must be `return acc + delta`.
+    if (last && last->kind == N_RETURN && last->lhs) {
+        bool found = false;
+        int d = -1;
+        if (vg_extract_acc_delta(cg, g, last->lhs, depth, &d, &found) && found && d >= 0) {
+            g->n_binds = saved_binds;
+            *out_delta = d;
+            *out_neg = false;
+            return true;
+        }
+    }
+    g->n_binds = saved_binds;
+    return false;
+}
+
+// Evaluates `VGraph` for one lane (`ind_reg` = 0 or 1) using `avx2` (256-bit YMM) or SSE2 (128-bit XMM),
+// returning the register holding `root_id` (or -1 if dry_run ran out of temp regs).
+static int vg_emit_lane(VGraph *g, int root_id, int ind_reg, const int const_reg[64],
+                        int pool_start, bool avx2, bool dry_run) {
+    int rem_uses[64];
+    int reg_of[64];
+    bool reg_busy[16] = {0};
+    for (int i = 0; i < g->n_nodes; i++) {
+        rem_uses[i] = g->nodes[i].use_count;
+        reg_of[i] = -1;
+    }
+    for (int r = 0; r < pool_start; r++) reg_busy[r] = true;
+
+    for (int i = 0; i <= root_id; i++) {
+        VNode *vn = &g->nodes[i];
+        if (vn->kind == VK_IND) { reg_of[i] = ind_reg; continue; }
+        if (vn->kind == VK_CONST || vn->kind == VK_INV) { reg_of[i] = const_reg[i]; continue; }
+        if (vn->use_count == 0 && i != root_id) continue;
+
+        int lreg = (vn->lhs >= 0) ? reg_of[vn->lhs] : -1;
+        int rreg = (vn->rhs >= 0) ? reg_of[vn->rhs] : -1;
+        bool l_is_temp = (vn->lhs >= 0 && lreg >= pool_start);
+        bool r_is_temp = (vn->rhs >= 0 && rreg >= pool_start);
+
+        // Decrement operand use counts; can reuse a dying temp reg in-place!
+        if (vn->lhs >= 0) rem_uses[vn->lhs]--;
+        if (vn->rhs >= 0) rem_uses[vn->rhs]--;
+
+        int dst = -1;
+        if (l_is_temp && rem_uses[vn->lhs] == 0) {
+            dst = lreg;
+        } else {
+            for (int r = pool_start; r < 16; r++) {
+                if (!reg_busy[r]) { dst = r; break; }
+            }
+            if (dst < 0) return -1;
+            reg_busy[dst] = true;
+        }
+
+        if (!dry_run) {
+            if (avx2) {
+                switch (vn->kind) {
+                case VK_ADD:     x_vpaddq_y(dst, lreg, rreg); break;
+                case VK_SUB:     x_vpsubq_y(dst, lreg, rreg); break;
+                case VK_AND:     x_vpand_y(dst, lreg, rreg); break;
+                case VK_OR:      x_vpor_y(dst, lreg, rreg); break;
+                case VK_XOR:     x_vpxor_y(dst, lreg, rreg); break;
+                case VK_SHL:     x_vpsllq_imm_y(dst, lreg, (uint8_t)vn->cval); break;
+                case VK_SRL:     x_vpsrlq_imm_y(dst, lreg, (uint8_t)vn->cval); break;
+                case VK_MIN_U15: x_vpminuw_y(dst, lreg, rreg); break;
+                case VK_MAX_U15: x_vpmaxuw_y(dst, lreg, rreg); break;
+                case VK_MIN_S64:
+                case VK_MAX_S64: {
+                    int mreg = -1;
+                    for (int r = pool_start; r < 16; r++) {
+                        if (!reg_busy[r] && r != dst && r != lreg && r != rreg) { mreg = r; break; }
+                    }
+                    if (mreg < 0) return -1;
+                    x_vpcmpgtq_y(mreg, lreg, rreg); // all-1s where l > r
+                    if (vn->kind == VK_MIN_S64) x_vpblendvb_y(dst, lreg, rreg, mreg);
+                    else                        x_vpblendvb_y(dst, rreg, lreg, mreg);
+                    break;
+                }
+                default: break;
+                }
+            } else {
+                // SSE2 2-operand form: move lhs into dst if dst != lreg.
+                if (dst != lreg) x_movdqa_rr(dst, lreg);
+                switch (vn->kind) {
+                case VK_ADD:     x_paddq(dst, rreg); break;
+                case VK_SUB:     x_psubq(dst, rreg); break;
+                case VK_AND:     x_pand(dst, rreg); break;
+                case VK_OR:      x_por(dst, rreg); break;
+                case VK_XOR:     x_pxor(dst, rreg); break;
+                case VK_SHL:     x_psllq_imm(dst, (uint8_t)vn->cval); break;
+                case VK_SRL:     x_psrlq_imm(dst, (uint8_t)vn->cval); break;
+                case VK_MIN_U15: x_pminsw(dst, rreg); break;
+                case VK_MAX_U15: x_pmaxsw(dst, rreg); break;
+                default: return -1;
+                }
+            }
+        } else if (avx2 && (vn->kind == VK_MIN_S64 || vn->kind == VK_MAX_S64)) {
+            int mreg = -1;
+            for (int r = pool_start; r < 16; r++) {
+                if (!reg_busy[r] && r != dst && r != lreg && r != rreg) { mreg = r; break; }
+            }
+            if (mreg < 0) return -1;
+        }
+
+        if (l_is_temp && rem_uses[vn->lhs] == 0 && lreg != dst) reg_busy[lreg] = false;
+        if (r_is_temp && rem_uses[vn->rhs] == 0 && rreg != dst) reg_busy[rreg] = false;
+        reg_of[i] = dst;
+    }
+    return reg_of[root_id];
+}
+
+static bool try_gen_vec_arith_reduction_loop(CG *cg, Node *n, bool hi_imm, int32_t end_imm,
+                                             int fixed_end_reg, int32_t end_disp,
+                                             int l_cond, int l_brk) {
+    if (!cg->release || !n->sym || n->sym->is_const_alias || n->sym->hw_reg < 0) return false;
+    if (!n->type || n->type->kind != TY_INT || n->type->size != 8) return false;
+    if (!n->body || n->body->kind != N_BLOCK || n->body->list.len == 0 || n->body->list.len > 6) return false;
+
+    Node *last = n->body->list.items[n->body->list.len - 1];
+    if (!last || last->kind != N_ASSIGN || last->lhs || !last->sym) return false;
+    Symbol *acc_sym = last->sym;
+    if (acc_sym->is_const_alias || acc_sym->hw_reg < 0 ||
+        !acc_sym->type || acc_sym->type->kind != TY_INT || acc_sym->type->size != 8) {
+        return false;
+    }
+    Symbol *idx_sym = n->sym;
+    if (acc_sym == idx_sym || acc_sym == idx_sym->alias_of || acc_sym->hw_reg == idx_sym->hw_reg) return false;
+
+    VGraph g = {0};
+    g.idx_sym = idx_sym;
+    g.acc_sym = acc_sym;
+    g.idx_nonneg = idx_sym->known_nonneg;
+
+    int root_id = -1;
+    bool neg_acc = false;
+    if (!vg_lower_block_to_delta(cg, &g, n->body, 0, &root_id, &neg_acc) || root_id < 0) {
+        return false;
+    }
+
+    // Compute exact reference counts for all nodes reachable from `root_id`.
+    bool reach[64] = {0};
+    reach[root_id] = true;
+    for (int i = root_id; i >= 0; i--) {
+        if (!reach[i]) continue;
+        int l = g.nodes[i].lhs, r = g.nodes[i].rhs;
+        if (l >= 0) { reach[l] = true; g.nodes[l].use_count++; }
+        if (r >= 0) { reach[r] = true; g.nodes[r].use_count++; }
+    }
+
+    // Assign hoisted constant/invariant registers starting at XMM/YMM 5.
+    int const_reg[64];
+    for (int i = 0; i < 64; i++) const_reg[i] = -1;
+    int next_reg = 5;
+    for (int i = 0; i <= root_id; i++) {
+        if (!reach[i]) continue;
+        if (g.nodes[i].kind == VK_CONST || g.nodes[i].kind == VK_INV) {
+            if (next_reg >= 12) return false; // keep at least 4 temp regs (12..15)
+            const_reg[i] = next_reg++;
+        }
+    }
+
+    // Dry-run register allocation check for AVX2 (and SSE2 if no general 64-bit min/max).
+    bool ok_avx2 = vg_emit_lane(&g, root_id, 0, const_reg, next_reg, true, true) >= 0;
+    bool ok_sse2 = !g.has_s64_minmax && (vg_emit_lane(&g, root_id, 0, const_reg, next_reg, false, true) >= 0);
+    if (!ok_avx2 && !ok_sse2) return false;
+
+    int r_i = idx_sym->hw_reg;
+    int r_acc = acc_sym->hw_reg;
+
+    // R11 = trip_count = end - r_i.
+    if (hi_imm)                  x_mov_ri(R11, (uint64_t)(int64_t)end_imm);
+    else if (fixed_end_reg >= 0) x_mov_rr(1, R11, fixed_end_reg);
+    else                         x_load(R11, RBP, end_disp);
+    x_alu_rr(ALU_SUB, 1, R11, r_i);
+    x_alu_ri(ALU_CMP, 1, R11, ok_sse2 ? 4 : 8);
+    x_jcc(CC_B, l_cond);
+
+    // Save non-volatile XMM6..XMM15 on stack around the vectorized loop (160 bytes, 16-byte aligned).
+    x_alu_ri(ALU_SUB, 1, RSP, 160);
+    for (int k = 0; k < 10; k++) {
+        x_movups_store(RSP, k * 16, XMM6 + k);
+    }
+
+    int l_sse2 = x_label();
+    int l_done = x_label();
+
+    if (ok_avx2) {
+        x_test_rip8(SEC_DATA, cg->avx2_flag_off, 1);
+        x_jcc(CC_E, ok_sse2 ? l_sse2 : l_done);
+        x_mov_rr(1, R10, R11);
+        x_shift_imm(5, 1, R10, 3); // R10 = trip_count / 8 (2x unrolled 4-wide YMM)
+        x_test_rr(1, R10, R10);
+        x_jcc(CC_E, ok_sse2 ? l_sse2 : l_done);
+
+        static const int64_t ramp4[4] = {0, 1, 2, 3};
+        static const int64_t four1 = 4;
+        static const int64_t eight1 = 8;
+        uint32_t off_ramp4  = add_rdata_bytes(cg, ramp4, sizeof(ramp4), 8);
+        uint32_t off_four1  = add_rdata_bytes(cg, &four1, 8, 8);
+        uint32_t off_eight1 = add_rdata_bytes(cg, &eight1, 8, 8);
+
+        // YMM0 = [i, i+1, i+2, i+3], YMM1 = [i+4..i+7], YMM2 = acc0 = 0, YMM3 = acc1 = 0, YMM4 = [8,8,8,8].
+        x_movq_xmm_gpr(0, r_i);
+        x_vpbroadcastq_y(0, 0);
+        x_vmovdqu_rip_y(4, SEC_RDATA, off_ramp4);
+        x_vpaddq_y(0, 0, 4);
+        x_vpbroadcastq_rip_y(4, SEC_RDATA, off_four1);
+        x_vpaddq_y(1, 0, 4);
+        x_vpxor_y(2, 2, 2);
+        x_vpxor_y(3, 3, 3);
+        x_vpbroadcastq_rip_y(4, SEC_RDATA, off_eight1);
+
+        // Load hoisted broadcast constants & invariants into YMM[5..next_reg-1].
+        for (int i = 0; i <= root_id; i++) {
+            if (const_reg[i] < 0) continue;
+            if (g.nodes[i].kind == VK_CONST) {
+                uint64_t v = (uint64_t)g.nodes[i].cval;
+                uint32_t off = add_rdata_bytes(cg, &v, 8, 8);
+                x_vpbroadcastq_rip_y(const_reg[i], SEC_RDATA, off);
+            } else {
+                x_push(R10);
+                x_push(R11);
+                gen_expr(cg, g.nodes[i].inv_node);
+                x_pop(R11);
+                x_pop(R10);
+                x_movq_xmm_gpr(const_reg[i], RAX);
+                x_vpbroadcastq_y(const_reg[i], const_reg[i]);
+            }
+        }
+
+        int l_avx_loop = x_label();
+        x_align_loop(16);
+        x_bind(l_avx_loop);
+        int res0 = vg_emit_lane(&g, root_id, 0, const_reg, next_reg, true, false);
+        if (neg_acc) x_vpsubq_y(2, 2, res0);
+        else         x_vpaddq_y(2, 2, res0);
+        int res1 = vg_emit_lane(&g, root_id, 1, const_reg, next_reg, true, false);
+        if (neg_acc) x_vpsubq_y(3, 3, res1);
+        else         x_vpaddq_y(3, 3, res1);
+        x_vpaddq_y(0, 0, 4);
+        x_vpaddq_y(1, 1, 4);
+        x_alu_ri(ALU_SUB, 1, R10, 1);
+        x_jcc(CC_NE, l_avx_loop);
+
+        x_vpaddq_y(2, 2, 3);
+        x_vextracti128(3, 2, 1);
+        x_paddq(2, 3);
+        x_pshufd(3, 2, 0xEE);
+        x_paddq(2, 3);
+        x_movq_gpr_xmm(RAX, 2);
+        x_vzeroupper();
+        x_alu_rr(ALU_ADD, 1, r_acc, RAX);
+        x_mov_rr(1, R10, R11);
+        x_alu_ri(ALU_AND, 1, R10, -8);
+        x_alu_rr(ALU_ADD, 1, r_i, R10);
+        x_jmp(l_done);
+    }
+
+    if (ok_sse2) {
+        x_bind(l_sse2);
+        x_mov_rr(1, R10, R11);
+        x_shift_imm(5, 1, R10, 2); // R10 = trip_count / 4 (2x unrolled 2-wide XMM)
+
+        static const int64_t ramp2[2] = {0, 1};
+        static const int64_t two2[2]  = {2, 2};
+        static const int64_t four2[2] = {4, 4};
+        uint32_t off_ramp2 = add_rdata_bytes(cg, ramp2, sizeof(ramp2), 8);
+        uint32_t off_two2  = add_rdata_bytes(cg, two2,  sizeof(two2),  8);
+        uint32_t off_four2 = add_rdata_bytes(cg, four2, sizeof(four2), 8);
+
+        x_movq_xmm_gpr(0, r_i);
+        x_punpcklqdq(0, 0);
+        x_movdqu_rip(4, SEC_RDATA, off_ramp2);
+        x_paddq(0, 4);
+        x_movdqa_rr(1, 0);
+        x_movdqu_rip(4, SEC_RDATA, off_two2);
+        x_paddq(1, 4);
+        x_pxor(2, 2);
+        x_pxor(3, 3);
+        x_movdqu_rip(4, SEC_RDATA, off_four2);
+
+        for (int i = 0; i <= root_id; i++) {
+            if (const_reg[i] < 0) continue;
+            if (g.nodes[i].kind == VK_CONST) {
+                int64_t pair[2] = {g.nodes[i].cval, g.nodes[i].cval};
+                uint32_t off = add_rdata_bytes(cg, pair, sizeof(pair), 8);
+                x_movdqu_rip(const_reg[i], SEC_RDATA, off);
+            } else {
+                x_push(R10);
+                x_push(R11);
+                gen_expr(cg, g.nodes[i].inv_node);
+                x_pop(R11);
+                x_pop(R10);
+                x_movq_xmm_gpr(const_reg[i], RAX);
+                x_punpcklqdq(const_reg[i], const_reg[i]);
+            }
+        }
+
+        int l_sse_loop = x_label();
+        x_align_loop(16);
+        x_bind(l_sse_loop);
+        int res0 = vg_emit_lane(&g, root_id, 0, const_reg, next_reg, false, false);
+        if (neg_acc) x_psubq(2, res0);
+        else         x_paddq(2, res0);
+        int res1 = vg_emit_lane(&g, root_id, 1, const_reg, next_reg, false, false);
+        if (neg_acc) x_psubq(3, res1);
+        else         x_paddq(3, res1);
+        x_paddq(0, 4);
+        x_paddq(1, 4);
+        x_alu_ri(ALU_SUB, 1, R10, 1);
+        x_jcc(CC_NE, l_sse_loop);
+
+        x_paddq(2, 3);
+        x_pshufd(3, 2, 0xEE);
+        x_paddq(2, 3);
+        x_movq_gpr_xmm(RAX, 2);
+        x_alu_rr(ALU_ADD, 1, r_acc, RAX);
+        x_mov_rr(1, R10, R11);
+        x_alu_ri(ALU_AND, 1, R10, -4);
+        x_alu_rr(ALU_ADD, 1, r_i, R10);
+    }
+
+    x_bind(l_done);
+    for (int k = 0; k < 10; k++) {
+        x_movups_load(XMM6 + k, RSP, k * 16);
+    }
+    x_alu_ri(ALU_ADD, 1, RSP, 160);
+
+    if (hi_imm)                  x_alu_ri(ALU_CMP, 1, r_i, end_imm);
+    else if (fixed_end_reg >= 0) x_alu_rr(ALU_CMP, 1, r_i, fixed_end_reg);
+    else                         x_alu_rm(ALU_CMP, 1, r_i, RBP, end_disp);
+    x_jcc(CC_E, l_brk);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Unified AVX2 (4-wide f64) / SSE2 (2-wide f64) Outer-Loop FP SIMD Vectorizer
+// Vectorizes `--release` unit-step range loops whose body computes pure f64
+// expressions of `f64(x)` and accumulates the iteration count of an early-exit
+// bounded f64 recurrence (`loop it < bound { ... if fp_cmp { return it } ... }`).
+// 100% IEEE-754 bit-exact with scalar execution.
+// ---------------------------------------------------------------------------
+
+typedef enum {
+    FK_IND,    // outer induction f64(x) in reg 0
+    FK_CONST,  // f64 literal (fbits)
+    FK_INV,    // loop-invariant f64 AST expression
+    FK_STATE,  // inner loop-carried f64 state var (state_idx = fbits)
+    FK_ADD,
+    FK_SUB,
+    FK_MUL,
+    FK_DIV,
+    FK_NEG     // lhs ^ rhs (rhs is sign-bit constant 0x8000000000000000)
+} FKind;
+
+typedef struct {
+    FKind kind;
+    int lhs, rhs;
+    uint64_t fbits;
+    Node *inv_node;
+    int tier;       // 0 = hoisted (const/inv), 1 = outer (per vector step), 2 = inner (per iter)
+    int use_count;
+} FNode;
+
+typedef struct {
+    Symbol *sym;
+    int fid;
+} FBind;
+
+typedef struct {
+    FNode nodes[64];
+    int n_nodes;
+    FBind binds[32];
+    int n_binds;
+    Symbol *idx_sym;
+    Symbol *acc_sym;
+    Node *outer_body;
+    int n_state;
+    Symbol *state_syms[4];
+    int state_init[4];
+    int state_node[4];
+    int state_next[4];
+    int cond_lhs;
+    int cond_rhs;
+    TokKind cond_op;
+} FGraph;
+
+static int fg_add(FGraph *g, FKind kind, int lhs, int rhs, uint64_t fbits, Node *inv_node) {
+    if (kind == FK_IND) {
+        for (int i = 0; i < g->n_nodes; i++) {
+            if (g->nodes[i].kind == FK_IND) return i;
+        }
+    } else if (kind == FK_CONST) {
+        for (int i = 0; i < g->n_nodes; i++) {
+            if (g->nodes[i].kind == FK_CONST && g->nodes[i].fbits == fbits) return i;
+        }
+    } else if (kind == FK_INV && inv_node && inv_node->kind == N_IDENT && inv_node->sym) {
+        for (int i = 0; i < g->n_nodes; i++) {
+            if (g->nodes[i].kind == FK_INV && g->nodes[i].inv_node &&
+                g->nodes[i].inv_node->kind == N_IDENT && g->nodes[i].inv_node->sym == inv_node->sym) {
+                return i;
+            }
+        }
+    }
+    if (g->n_nodes >= 64) return -1;
+    FNode fn = {0};
+    fn.kind = kind;
+    fn.lhs = lhs;
+    fn.rhs = rhs;
+    fn.fbits = fbits;
+    fn.inv_node = inv_node;
+    if (kind == FK_CONST || kind == FK_INV) {
+        fn.tier = 0;
+    } else if (kind == FK_IND) {
+        fn.tier = 1;
+    } else if (kind == FK_STATE) {
+        fn.tier = 2;
     } else {
-        load_var(base_sym, R9);
+        int tl = (lhs >= 0) ? g->nodes[lhs].tier : 0;
+        int tr = (rhs >= 0) ? g->nodes[rhs].tier : 0;
+        int tm = tl > tr ? tl : tr;
+        fn.tier = (tm == 2) ? 2 : 1;
+    }
+    int id = g->n_nodes++;
+    g->nodes[id] = fn;
+    return id;
+}
+
+static int fg_lookup(FGraph *g, Symbol *s) {
+    for (int i = g->n_binds - 1; i >= 0; i--) {
+        if (g->binds[i].sym == s) return g->binds[i].fid;
+    }
+    return -1;
+}
+
+static bool fg_bind(FGraph *g, Symbol *s, int fid) {
+    for (int i = g->n_binds - 1; i >= 0; i--) {
+        if (g->binds[i].sym == s) {
+            g->binds[i].fid = fid;
+            return true;
+        }
+    }
+    if (g->n_binds >= 32) return false;
+    g->binds[g->n_binds].sym = s;
+    g->binds[g->n_binds].fid = fid;
+    g->n_binds++;
+    return true;
+}
+
+static int fg_lower_expr(FGraph *g, Node *n, int depth) {
+    if (!n || depth > 8 || n->type != &ty_f64) return -1;
+    if (n->kind == N_FLOAT || n->is_const) {
+        uint64_t fbits = 0;
+        memcpy(&fbits, &n->fval, 8);
+        return fg_add(g, FK_CONST, -1, -1, fbits, NULL);
+    }
+    if (n->kind == N_CONV && n->lhs && n->lhs->kind == N_IDENT && !n->lhs->implicit_slice &&
+        n->lhs->sym == g->idx_sym) {
+        return fg_add(g, FK_IND, -1, -1, 0, NULL);
+    }
+    if (n->kind == N_IDENT && !n->implicit_slice && n->sym) {
+        if (n->sym->is_const_alias) {
+            uint64_t fbits = 0;
+            memcpy(&fbits, &n->sym->fval, 8);
+            return fg_add(g, FK_CONST, -1, -1, fbits, NULL);
+        }
+        int b = fg_lookup(g, n->sym);
+        if (b >= 0) return b;
+        if (n->sym == g->idx_sym || n->sym == g->acc_sym ||
+            (g->acc_sym->alias_of && n->sym == g->acc_sym->alias_of)) {
+            return -1;
+        }
+        if (!node_modifies_or_addrs_sym(g->outer_body, n->sym)) {
+            return fg_add(g, FK_INV, -1, -1, 0, n);
+        }
+        return -1;
+    }
+    if (n->kind == N_UNARY && n->op == T_MINUS) {
+        int l = fg_lower_expr(g, n->lhs, depth + 1);
+        if (l < 0) return -1;
+        int sb = fg_add(g, FK_CONST, -1, -1, 0x8000000000000000ULL, NULL);
+        if (sb < 0) return -1;
+        return fg_add(g, FK_NEG, l, sb, 0, NULL);
+    }
+    if (n->kind == N_BINARY) {
+        int l = fg_lower_expr(g, n->lhs, depth + 1);
+        int r = fg_lower_expr(g, n->rhs, depth + 1);
+        if (l < 0 || r < 0) return -1;
+        if (n->op == T_STAR) {
+            // IEEE-754 exact `2.0 * x` / `x * 2.0` -> `x + x` (saves a multiply & hoisted 2.0).
+            if (g->nodes[l].kind == FK_CONST && g->nodes[l].fbits == 0x4000000000000000ULL) {
+                return fg_add(g, FK_ADD, r, r, 0, NULL);
+            }
+            if (g->nodes[r].kind == FK_CONST && g->nodes[r].fbits == 0x4000000000000000ULL) {
+                return fg_add(g, FK_ADD, l, l, 0, NULL);
+            }
+            return fg_add(g, FK_MUL, l, r, 0, NULL);
+        }
+        if (n->op == T_PLUS)  return fg_add(g, FK_ADD, l, r, 0, NULL);
+        if (n->op == T_MINUS) return fg_add(g, FK_SUB, l, r, 0, NULL);
+        if (n->op == T_SLASH) return fg_add(g, FK_DIV, l, r, 0, NULL);
+    }
+    return -1;
+}
+
+static void fg_emit_op(FKind kind, int dst, int lreg, int rreg, bool avx2) {
+    if (avx2) {
+        switch (kind) {
+        case FK_ADD: x_vaddpd_y(dst, lreg, rreg); break;
+        case FK_SUB: x_vsubpd_y(dst, lreg, rreg); break;
+        case FK_MUL: x_vmulpd_y(dst, lreg, rreg); break;
+        case FK_DIV: x_vdivpd_y(dst, lreg, rreg); break;
+        case FK_NEG: x_vpxor_y(dst, lreg, rreg); break;
+        default: break;
+        }
+    } else {
+        if (dst != lreg) x_movdqa_rr(dst, lreg);
+        switch (kind) {
+        case FK_ADD: x_addpd(dst, rreg); break;
+        case FK_SUB: x_subpd(dst, rreg); break;
+        case FK_MUL: x_mulpd(dst, rreg); break;
+        case FK_DIV: x_divpd(dst, rreg); break;
+        case FK_NEG: x_pxor(dst, rreg); break;
+        default: break;
+        }
+    }
+}
+
+// Emits tier-1 (outer per-vector-step) nodes that feed `outer_live` or `state_init`,
+// placing persistent outer values into `fixed_reg[i]` and initializing `state_reg[0..n_state-1]`.
+static bool fg_emit_outer_step(FGraph *g, const int fixed_reg[64], const int state_reg[4],
+                               const bool reach_outer[64], int pool_start, bool avx2, bool dry_run) {
+    int rem_uses[64] = {0};
+    int reg_of[64];
+    bool reg_busy[16] = {0};
+    for (int i = 0; i < 64; i++) reg_of[i] = fixed_reg[i];
+    for (int r = 0; r < pool_start; r++) reg_busy[r] = true;
+
+    for (int i = 0; i < g->n_nodes; i++) {
+        if (!reach_outer[i] || g->nodes[i].tier != 1) continue;
+        if (g->nodes[i].kind == FK_IND) continue;
+        if (g->nodes[i].lhs >= 0) rem_uses[g->nodes[i].lhs]++;
+        if (g->nodes[i].rhs >= 0) rem_uses[g->nodes[i].rhs]++;
+    }
+    for (int k = 0; k < g->n_state; k++) {
+        int id = g->state_init[k];
+        if (id >= 0 && g->nodes[id].tier == 1) rem_uses[id]++;
     }
 
-    x_mov_ri(RAX, 0);
-    x_mov_ri(RCX, 0);
-    x_mov_ri(RDX, 0);
-    x_mov_ri(R8, 0);
+    for (int i = 0; i < g->n_nodes; i++) {
+        FNode *fn = &g->nodes[i];
+        if (!reach_outer[i] || fn->tier != 1 || fn->kind == FK_IND) continue;
+        int lreg = reg_of[fn->lhs];
+        int rreg = reg_of[fn->rhs];
+        bool l_tmp = (fn->lhs >= 0 && lreg >= pool_start);
+        bool r_tmp = (fn->rhs >= 0 && rreg >= pool_start);
+        if (fn->lhs >= 0) rem_uses[fn->lhs]--;
+        if (fn->rhs >= 0) rem_uses[fn->rhs]--;
 
-    int l_unroll = x_label();
-    x_bind(l_unroll);
-    x_alu_rm_sib_disp(ALU_ADD, 1, RAX, breg, r_i, 8, 0);
-    x_alu_rm_sib_disp(ALU_ADD, 1, RCX, breg, r_i, 8, 8);
-    x_alu_rm_sib_disp(ALU_ADD, 1, RDX, breg, r_i, 8, 16);
-    x_alu_rm_sib_disp(ALU_ADD, 1, R8,  breg, r_i, 8, 24);
-    x_alu_rm_sib_disp(ALU_ADD, 1, RAX, breg, r_i, 8, 32);
-    x_alu_rm_sib_disp(ALU_ADD, 1, RCX, breg, r_i, 8, 40);
-    x_alu_rm_sib_disp(ALU_ADD, 1, RDX, breg, r_i, 8, 48);
-    x_alu_rm_sib_disp(ALU_ADD, 1, R8,  breg, r_i, 8, 56);
-    if (has_inv) x_alu_rr(ALU_ADD, 1, r_acc, R10);
-    x_alu_ri(ALU_ADD, 1, r_i, 8);
-    x_alu_ri(ALU_SUB, 1, R11, 1);
-    x_jcc(CC_NE, l_unroll);
+        int dst = fixed_reg[i];
+        if (dst < 0) {
+            if (l_tmp && rem_uses[fn->lhs] == 0) {
+                dst = lreg;
+            } else if (!avx2 && (fn->kind == FK_ADD || fn->kind == FK_MUL || fn->kind == FK_NEG) &&
+                       r_tmp && rem_uses[fn->rhs] == 0) {
+                dst = rreg;
+                int t = lreg; lreg = rreg; rreg = t;
+            } else {
+                for (int r = pool_start; r < 16; r++) {
+                    if (!reg_busy[r]) { dst = r; break; }
+                }
+                if (dst < 0) return false;
+                reg_busy[dst] = true;
+            }
+        }
+        if (!dry_run) {
+            fg_emit_op(fn->kind, dst, lreg, rreg, avx2);
+        }
+        if (l_tmp && rem_uses[fn->lhs] == 0 && lreg != dst) reg_busy[lreg] = false;
+        if (r_tmp && rem_uses[fn->rhs] == 0 && rreg != dst) reg_busy[rreg] = false;
+        reg_of[i] = dst;
+    }
 
-    x_alu_rr(ALU_ADD, 1, RAX, RCX);
-    x_alu_rr(ALU_ADD, 1, RDX, R8);
-    x_alu_rr(ALU_ADD, 1, RAX, RDX);
-    if (p.mem_shift > 0) x_shift_imm(4, 1, RAX, (uint8_t)p.mem_shift);
-    else if (p.mem_mul != 1) x_imul_rri(1, RAX, RAX, (int32_t)p.mem_mul);
-    x_alu_rr(p.mem_neg ? ALU_SUB : ALU_ADD, 1, r_acc, RAX);
+    // Initialize inner state registers for this vector block.
+    if (!dry_run) {
+        for (int k = 0; k < g->n_state; k++) {
+            int id = g->state_init[k];
+            int sr = state_reg[k];
+            if (g->nodes[id].kind == FK_CONST && g->nodes[id].fbits == 0) {
+                if (avx2) x_vpxor_y(sr, sr, sr);
+                else      x_pxor(sr, sr);
+            } else {
+                int src = reg_of[id];
+                if (avx2) x_vmovapd_y(sr, src);
+                else      x_movdqa_rr(sr, src);
+            }
+        }
+    }
+    return true;
+}
+
+// Emits the tier-2 inner loop body, split around the early-exit branch so shared
+// temps (like `zr2`, `zi2`) stay live across the branch without recomputation.
+static bool fg_emit_inner_step(FGraph *g, const int fixed_reg[64], const int state_reg[4],
+                               const bool reach_inner[64], const bool pre_branch[64],
+                               int pool_start, int l_inner_done, bool avx2, bool dry_run) {
+    int rem_uses[64] = {0};
+    int reg_of[64];
+    bool reg_busy[16] = {0};
+    for (int i = 0; i < 64; i++) reg_of[i] = fixed_reg[i];
+    for (int r = 0; r < pool_start; r++) reg_busy[r] = true;
+
+    for (int i = 0; i < g->n_nodes; i++) {
+        if (!reach_inner[i] || g->nodes[i].tier != 2 || g->nodes[i].kind == FK_STATE) continue;
+        if (g->nodes[i].lhs >= 0) rem_uses[g->nodes[i].lhs]++;
+        if (g->nodes[i].rhs >= 0) rem_uses[g->nodes[i].rhs]++;
+    }
+    rem_uses[g->cond_lhs]++;
+    rem_uses[g->cond_rhs]++;
+    for (int k = 0; k < g->n_state; k++) rem_uses[g->state_next[k]]++;
+
+    // Pass 1: nodes needed before the early-exit check.
+    for (int i = 0; i < g->n_nodes; i++) {
+        FNode *fn = &g->nodes[i];
+        if (!reach_inner[i] || fn->tier != 2 || fn->kind == FK_STATE || !pre_branch[i]) continue;
+        int lreg = reg_of[fn->lhs];
+        int rreg = reg_of[fn->rhs];
+        bool l_tmp = (fn->lhs >= 0 && lreg >= pool_start);
+        bool r_tmp = (fn->rhs >= 0 && rreg >= pool_start);
+        if (fn->lhs >= 0) rem_uses[fn->lhs]--;
+        if (fn->rhs >= 0) rem_uses[fn->rhs]--;
+
+        int dst = -1;
+        if (l_tmp && rem_uses[fn->lhs] == 0) {
+            dst = lreg;
+        } else if (!avx2 && (fn->kind == FK_ADD || fn->kind == FK_MUL || fn->kind == FK_NEG) &&
+                   r_tmp && rem_uses[fn->rhs] == 0) {
+            dst = rreg;
+            int t = lreg; lreg = rreg; rreg = t;
+        } else {
+            for (int r = pool_start; r < 16; r++) {
+                if (!reg_busy[r]) { dst = r; break; }
+            }
+            if (dst < 0) return false;
+            reg_busy[dst] = true;
+        }
+        if (!dry_run) fg_emit_op(fn->kind, dst, lreg, rreg, avx2);
+        if (l_tmp && rem_uses[fn->lhs] == 0 && lreg != dst) reg_busy[lreg] = false;
+        if (r_tmp && rem_uses[fn->rhs] == 0 && rreg != dst) reg_busy[rreg] = false;
+        reg_of[i] = dst;
+    }
+
+    // Escape condition compare -> active &= ~escaped -> early exit if all lanes inactive.
+    int clreg = reg_of[g->cond_lhs];
+    int crreg = reg_of[g->cond_rhs];
+    bool cl_tmp = (clreg >= pool_start);
+    bool cr_tmp = (crreg >= pool_start);
+    rem_uses[g->cond_lhs]--;
+    rem_uses[g->cond_rhs]--;
+
+    // Ordered escape predicate (matches `ucomisd` NaN semantics bit-for-bit):
+    // GT: b < a (pred 1); GE: b <= a (pred 2); LT: a < b (pred 1); LE: a <= b (pred 2);
+    // EQ: a == b (pred 0); NE: a != b (pred 4, unordered).
+    int cmp_a = clreg, cmp_b = crreg;
+    uint8_t pred = 1;
+    bool a_tmp = cl_tmp, b_tmp = cr_tmp;
+    int a_id = g->cond_lhs, b_id = g->cond_rhs;
+    switch (g->cond_op) {
+    case T_GT: cmp_a = crreg; cmp_b = clreg; a_tmp = cr_tmp; b_tmp = cl_tmp; a_id = g->cond_rhs; b_id = g->cond_lhs; pred = 1; break;
+    case T_GE: cmp_a = crreg; cmp_b = clreg; a_tmp = cr_tmp; b_tmp = cl_tmp; a_id = g->cond_rhs; b_id = g->cond_lhs; pred = 2; break;
+    case T_LT: pred = 1; break;
+    case T_LE: pred = 2; break;
+    case T_EQ: pred = 0; break;
+    case T_NE: pred = 4; break;
+    default: return false;
+    }
+
+    int esc_reg = -1;
+    if (a_tmp && rem_uses[a_id] == 0) {
+        esc_reg = cmp_a;
+    } else if (avx2 && b_tmp && rem_uses[b_id] == 0) {
+        esc_reg = cmp_b;
+    } else {
+        for (int r = pool_start; r < 16; r++) {
+            if (!reg_busy[r]) { esc_reg = r; break; }
+        }
+        if (esc_reg < 0) return false;
+        reg_busy[esc_reg] = true;
+    }
+    if (!dry_run) {
+        if (avx2) {
+            x_vcmppd_y(esc_reg, cmp_a, cmp_b, pred);
+            x_vpandn_y(2, esc_reg, 2); // YMM2 (active) &= ~esc_reg
+            x_vmovmskpd_y(RAX, 2);
+            x_test_rr(0, RAX, RAX);
+            x_jcc(CC_E, l_inner_done);
+            x_vpsubq_y(1, 1, 2);       // YMM1 (total_cnt) += active lanes (active is -1 per active lane)
+        } else {
+            if (esc_reg != cmp_a) x_movdqa_rr(esc_reg, cmp_a);
+            x_cmppd(esc_reg, cmp_b, pred);
+            x_pandn(esc_reg, 2);       // esc_reg = ~esc_reg & XMM2 (active)
+            x_movdqa_rr(2, esc_reg);
+            x_movmskpd(RAX, 2);
+            x_test_rr(0, RAX, RAX);
+            x_jcc(CC_E, l_inner_done);
+            x_psubq(1, 2);             // XMM1 (total_cnt) += active lanes
+        }
+    }
+    if (a_tmp && rem_uses[a_id] == 0 && cmp_a != esc_reg) reg_busy[cmp_a] = false;
+    if (b_tmp && rem_uses[b_id] == 0 && cmp_b != esc_reg) reg_busy[cmp_b] = false;
+    reg_busy[esc_reg] = false;
+
+    // Pass 2: remaining tier-2 nodes computing next state values.
+    for (int i = 0; i < g->n_nodes; i++) {
+        FNode *fn = &g->nodes[i];
+        if (!reach_inner[i] || fn->tier != 2 || fn->kind == FK_STATE || pre_branch[i]) continue;
+        int lreg = reg_of[fn->lhs];
+        int rreg = reg_of[fn->rhs];
+        bool l_tmp = (fn->lhs >= 0 && lreg >= pool_start);
+        bool r_tmp = (fn->rhs >= 0 && rreg >= pool_start);
+        if (fn->lhs >= 0) rem_uses[fn->lhs]--;
+        if (fn->rhs >= 0) rem_uses[fn->rhs]--;
+
+        int dst = -1;
+        if (l_tmp && rem_uses[fn->lhs] == 0) {
+            dst = lreg;
+        } else if (!avx2 && (fn->kind == FK_ADD || fn->kind == FK_MUL || fn->kind == FK_NEG) &&
+                   r_tmp && rem_uses[fn->rhs] == 0) {
+            dst = rreg;
+            int t = lreg; lreg = rreg; rreg = t;
+        } else {
+            for (int r = pool_start; r < 16; r++) {
+                if (!reg_busy[r]) { dst = r; break; }
+            }
+            if (dst < 0) return false;
+            reg_busy[dst] = true;
+        }
+        if (!dry_run) fg_emit_op(fn->kind, dst, lreg, rreg, avx2);
+        if (l_tmp && rem_uses[fn->lhs] == 0 && lreg != dst) reg_busy[lreg] = false;
+        if (r_tmp && rem_uses[fn->rhs] == 0 && rreg != dst) reg_busy[rreg] = false;
+        reg_of[i] = dst;
+    }
+
+    // Parallel move of `reg_of[state_next[k]]` -> `state_reg[k]` (cycle-safe).
+    int src_r[4];
+    for (int k = 0; k < g->n_state; k++) src_r[k] = reg_of[g->state_next[k]];
+    for (int k = 0; k < g->n_state; k++) {
+        int dst = state_reg[k];
+        // If any later state `j > k` still needs to read `dst`, stash it into a free temp first.
+        for (int j = k + 1; j < g->n_state; j++) {
+            if (src_r[j] == dst) {
+                int tmp = -1;
+                for (int r = pool_start; r < 16; r++) {
+                    if (!reg_busy[r]) { tmp = r; break; }
+                }
+                if (tmp < 0) return false;
+                reg_busy[tmp] = true;
+                if (!dry_run) {
+                    if (avx2) x_vmovapd_y(tmp, dst);
+                    else      x_movdqa_rr(tmp, dst);
+                }
+                for (int m = j; m < g->n_state; m++) {
+                    if (src_r[m] == dst) src_r[m] = tmp;
+                }
+                break;
+            }
+        }
+        if (!dry_run && src_r[k] != dst) {
+            if (avx2) x_vmovapd_y(dst, src_r[k]);
+            else      x_movdqa_rr(dst, src_r[k]);
+        }
+        if (src_r[k] >= pool_start) reg_busy[src_r[k]] = false;
+    }
+    return true;
+}
+
+static bool try_gen_vec_fp_loop(CG *cg, Node *n, bool hi_imm, int32_t end_imm,
+                                int fixed_end_reg, int32_t end_disp,
+                                int l_cond, int l_brk) {
+    if (!cg->release || !n->sym || n->sym->is_const_alias || n->sym->hw_reg < 0) return false;
+    if (!n->type || n->type->kind != TY_INT || (n->type->size != 4 && n->type->size != 8)) return false;
+    if (!n->body || n->body->kind != N_BLOCK || n->body->list.len == 0 || n->body->list.len > 6) return false;
+
+    Node *last = n->body->list.items[n->body->list.len - 1];
+    if (!last || last->kind != N_ASSIGN || last->lhs || !last->sym) return false;
+    if (last->op != T_PLUS_ASSIGN && last->op != T_MINUS_ASSIGN) return false;
+    Symbol *acc_sym = last->sym;
+    if (acc_sym->is_const_alias || acc_sym->hw_reg < 0 ||
+        !acc_sym->type || acc_sym->type->kind != TY_INT || acc_sym->type->size != 8) {
+        return false;
+    }
+    Symbol *idx_sym = n->sym;
+    if (acc_sym == idx_sym || acc_sym == idx_sym->alias_of || acc_sym->hw_reg == idx_sym->hw_reg) return false;
+    bool neg_acc = (last->op == T_MINUS_ASSIGN);
+
+    // Unwrap optional widening conversion `i64(call(...))`.
+    Node *call = last->rhs;
+    if (call && call->kind == N_CONV && call->lhs && call->type && call->type->kind == TY_INT && call->type->size == 8) {
+        call = call->lhs;
+    }
+    if (!call || call->kind != N_CALL || !call->sym || call->sym->is_extern ||
+        !call->sym->decl || !call->sym->decl->body || call->sym->decl->body->kind != N_BLOCK) {
+        return false;
+    }
+    Node *callee = call->sym->decl;
+    if (callee->list.len != call->list.len || call->list.len > 8) return false;
+    if (!call->type || call->type->kind != TY_INT) return false;
+
+    // Lower outer pre-statements (`var cr = ...`).
+    FGraph g = {0};
+    g.idx_sym = idx_sym;
+    g.acc_sym = acc_sym;
+    g.outer_body = n->body;
+
+    for (int i = 0; i < n->body->list.len - 1; i++) {
+        Node *st = n->body->list.items[i];
+        if (!st || st->kind != N_VAR || !st->sym || !st->rhs || st->sym->type != &ty_f64) return false;
+        if (st->sym->addr_taken || node_modifies_or_addrs_sym(n->body, st->sym)) return false;
+        int fid = fg_lower_expr(&g, st->rhs, 0);
+        if (fid < 0 || !fg_bind(&g, st->sym, fid)) return false;
+    }
+
+    // Lower call arguments: f64 args bind to FGraph nodes; integer args can supply the loop bound.
+    Node *int_arg_nodes[8] = {0};
+    Symbol *int_param_syms[8] = {0};
+    int n_int_args = 0;
+    for (int i = 0; i < call->list.len; i++) {
+        Symbol *ps = callee->list.items[i]->sym;
+        Node *arg = call->list.items[i];
+        if (!ps || node_modifies_or_addrs_sym(callee->body, ps)) return false;
+        if (ps->type == &ty_f64) {
+            int fid = fg_lower_expr(&g, arg, 0);
+            if (fid < 0 || !fg_bind(&g, ps, fid)) return false;
+        } else if (ps->type && ps->type->kind == TY_INT) {
+            if (!is_call_free_expr(arg, cg->release) ||
+                node_reads_sym(arg, idx_sym) || node_reads_sym(arg, acc_sym)) {
+                return false;
+            }
+            int_param_syms[n_int_args] = ps;
+            int_arg_nodes[n_int_args] = arg;
+            n_int_args++;
+        } else {
+            return false;
+        }
+    }
+
+    // Match callee body:
+    //   var s0: f64 = ...; ...; var it = 0; loop it < bound { ... } return bound
+    Node *cbody = callee->body;
+    if (cbody->list.len < 3 || cbody->list.len > 10) return false;
+    Node *c_ret = cbody->list.items[cbody->list.len - 1];
+    Node *c_loop = cbody->list.items[cbody->list.len - 2];
+    if (!c_ret || c_ret->kind != N_RETURN || !c_ret->lhs) return false;
+    if (!c_loop || c_loop->kind != N_LOOP_COND || !c_loop->cond || !c_loop->body || c_loop->body->kind != N_BLOCK) {
+        return false;
+    }
+
+    Symbol *it_sym = NULL;
+    for (int i = 0; i < cbody->list.len - 2; i++) {
+        Node *st = cbody->list.items[i];
+        if (!st || st->kind != N_VAR || !st->sym || !st->rhs || st->sym->addr_taken) return false;
+        if (st->sym->type == &ty_f64) {
+            if (g.n_state >= 4) return false;
+            int init_id = fg_lower_expr(&g, st->rhs, 0);
+            if (init_id < 0) return false;
+            int sid = fg_add(&g, FK_STATE, -1, -1, (uint64_t)g.n_state, NULL);
+            if (sid < 0 || !fg_bind(&g, st->sym, sid)) return false;
+            g.state_syms[g.n_state] = st->sym;
+            g.state_init[g.n_state] = init_id;
+            g.state_node[g.n_state] = sid;
+            g.state_next[g.n_state] = sid; // default unchanged
+            g.n_state++;
+        } else if (st->sym->type && st->sym->type->kind == TY_INT && !it_sym &&
+                   st->rhs->is_const && st->rhs->cval == 0) {
+            it_sym = st->sym;
+        } else {
+            return false;
+        }
+    }
+    if (!it_sym || g.n_state == 0) return false;
+
+    // Match `loop it < bound` and `return bound`.
+    if (c_loop->cond->kind != N_BINARY || c_loop->cond->op != T_LT ||
+        !c_loop->cond->lhs || c_loop->cond->lhs->kind != N_IDENT || c_loop->cond->lhs->sym != it_sym) {
+        return false;
+    }
+    Node *bound_expr = c_loop->cond->rhs;
+    Node *caller_bound_node = NULL;
+    if (bound_expr && bound_expr->is_const) {
+        if (!c_ret->lhs->is_const || c_ret->lhs->cval != bound_expr->cval) return false;
+        caller_bound_node = bound_expr;
+    } else if (bound_expr && bound_expr->kind == N_IDENT && !bound_expr->implicit_slice && bound_expr->sym) {
+        if (c_ret->lhs->kind != N_IDENT || c_ret->lhs->sym != bound_expr->sym) return false;
+        for (int i = 0; i < n_int_args; i++) {
+            if (int_param_syms[i] == bound_expr->sym) {
+                caller_bound_node = int_arg_nodes[i];
+                break;
+            }
+        }
+        if (!caller_bound_node) return false;
+    } else {
+        return false;
+    }
+
+    // Match inner loop body:
+    //   [var t: f64 = ...]*
+    //   if f64_a <cmp> f64_b { return it }
+    //   [state_k = ...; | var t: f64 = ...]*
+    //   it += 1
+    Node *lbody = c_loop->body;
+    if (lbody->list.len < 3 || lbody->list.len > 12) return false;
+    Node *inc_st = lbody->list.items[lbody->list.len - 1];
+    if (!inc_st || inc_st->kind != N_ASSIGN || inc_st->lhs || inc_st->sym != it_sym) return false;
+    bool ok_inc = (inc_st->op == T_PLUS_ASSIGN && inc_st->rhs && inc_st->rhs->is_const && inc_st->rhs->cval == 1);
+    if (!ok_inc) return false;
+
+    bool seen_guard = false;
+    for (int i = 0; i < lbody->list.len - 1; i++) {
+        Node *st = lbody->list.items[i];
+        if (!st) return false;
+        if (st->kind == N_VAR && st->sym && st->rhs && st->sym->type == &ty_f64 && !st->sym->addr_taken) {
+            if (node_modifies_or_addrs_sym(lbody, st->sym)) return false;
+            int fid = fg_lower_expr(&g, st->rhs, 0);
+            if (fid < 0 || !fg_bind(&g, st->sym, fid)) return false;
+        } else if (!seen_guard && st->kind == N_IF && !st->els && st->cond && st->cond->kind == N_BINARY &&
+                   st->body && st->body->kind == N_BLOCK && st->body->list.len == 1) {
+            Node *r = st->body->list.items[0];
+            if (!r || r->kind != N_RETURN || !r->lhs || r->lhs->kind != N_IDENT || r->lhs->sym != it_sym) {
+                return false;
+            }
+            TokKind op = st->cond->op;
+            if (op != T_GT && op != T_GE && op != T_LT && op != T_LE && op != T_EQ && op != T_NE) return false;
+            int cl = fg_lower_expr(&g, st->cond->lhs, 0);
+            int cr = fg_lower_expr(&g, st->cond->rhs, 0);
+            if (cl < 0 || cr < 0) return false;
+            g.cond_lhs = cl;
+            g.cond_rhs = cr;
+            g.cond_op = op;
+            seen_guard = true;
+        } else if (seen_guard && st->kind == N_ASSIGN && !st->lhs && st->sym && st->op == T_ASSIGN &&
+                   st->sym->type == &ty_f64) {
+            int sidx = -1;
+            for (int k = 0; k < g.n_state; k++) {
+                if (g.state_syms[k] == st->sym) { sidx = k; break; }
+            }
+            if (sidx < 0) return false;
+            int fid = fg_lower_expr(&g, st->rhs, 0);
+            if (fid < 0 || !fg_bind(&g, st->sym, fid)) return false;
+            g.state_next[sidx] = fid;
+        } else {
+            return false;
+        }
+    }
+    if (!seen_guard) return false;
+
+    // Compute reachability for inner (tier 2), pre_branch, and outer (tier 1) subgraphs.
+    bool reach_inner[64] = {0};
+    bool pre_branch[64] = {0};
+    bool outer_live[64] = {0};
+    bool reach_outer[64] = {0};
+
+    pre_branch[g.cond_lhs] = true;
+    pre_branch[g.cond_rhs] = true;
+    reach_inner[g.cond_lhs] = true;
+    reach_inner[g.cond_rhs] = true;
+    for (int k = 0; k < g.n_state; k++) reach_inner[g.state_next[k]] = true;
+
+    for (int i = g.n_nodes - 1; i >= 0; i--) {
+        if (pre_branch[i] && g.nodes[i].tier == 2) {
+            if (g.nodes[i].lhs >= 0) pre_branch[g.nodes[i].lhs] = true;
+            if (g.nodes[i].rhs >= 0) pre_branch[g.nodes[i].rhs] = true;
+        }
+        if (reach_inner[i]) {
+            if (g.nodes[i].tier == 2) {
+                if (g.nodes[i].lhs >= 0) reach_inner[g.nodes[i].lhs] = true;
+                if (g.nodes[i].rhs >= 0) reach_inner[g.nodes[i].rhs] = true;
+            } else if (g.nodes[i].tier == 1) {
+                outer_live[i] = true;
+                reach_outer[i] = true;
+            }
+        }
+    }
+    for (int k = 0; k < g.n_state; k++) {
+        int id = g.state_init[k];
+        if (g.nodes[id].tier == 1) reach_outer[id] = true;
+    }
+    for (int i = g.n_nodes - 1; i >= 0; i--) {
+        if (reach_outer[i] && g.nodes[i].tier == 1) {
+            if (g.nodes[i].lhs >= 0) reach_outer[g.nodes[i].lhs] = true;
+            if (g.nodes[i].rhs >= 0) reach_outer[g.nodes[i].rhs] = true;
+        }
+    }
+
+    // Mark which tier-0 (hoisted const/inv) nodes actually need a register.
+    bool need_hoist[64] = {0};
+    for (int i = 0; i < g.n_nodes; i++) {
+        if (reach_outer[i] && g.nodes[i].tier == 1) {
+            if (g.nodes[i].lhs >= 0 && g.nodes[g.nodes[i].lhs].tier == 0) need_hoist[g.nodes[i].lhs] = true;
+            if (g.nodes[i].rhs >= 0 && g.nodes[g.nodes[i].rhs].tier == 0) need_hoist[g.nodes[i].rhs] = true;
+        }
+        if (reach_inner[i] && g.nodes[i].tier == 2) {
+            if (g.nodes[i].lhs >= 0 && g.nodes[g.nodes[i].lhs].tier == 0) need_hoist[g.nodes[i].lhs] = true;
+            if (g.nodes[i].rhs >= 0 && g.nodes[g.nodes[i].rhs].tier == 0) need_hoist[g.nodes[i].rhs] = true;
+        }
+    }
+    if (g.nodes[g.cond_lhs].tier == 0) need_hoist[g.cond_lhs] = true;
+    if (g.nodes[g.cond_rhs].tier == 0) need_hoist[g.cond_rhs] = true;
+    for (int k = 0; k < g.n_state; k++) {
+        int id = g.state_init[k];
+        if (g.nodes[id].tier == 0 && !(g.nodes[id].kind == FK_CONST && g.nodes[id].fbits == 0)) {
+            need_hoist[id] = true;
+        }
+        int nid = g.state_next[k];
+        if (g.nodes[nid].tier == 0) need_hoist[nid] = true;
+    }
+
+    // Assign fixed registers:
+    //   0 = vx, 1 = total_cnt, 2 = active
+    //   3.. = hoisted consts/invs, outer_live values, state regs, then temp pool up to 15.
+    int fixed_reg[64];
+    for (int i = 0; i < 64; i++) fixed_reg[i] = -1;
+    for (int i = 0; i < g.n_nodes; i++) {
+        if (g.nodes[i].kind == FK_IND) fixed_reg[i] = 0;
+    }
+    int next_reg = 3;
+    int inv_nodes[16];
+    int n_inv = 0;
+    for (int i = 0; i < g.n_nodes; i++) {
+        if (!need_hoist[i]) continue;
+        if (next_reg >= 14) return false;
+        fixed_reg[i] = next_reg++;
+        if (g.nodes[i].kind == FK_INV) {
+            if (n_inv >= 16) return false;
+            inv_nodes[n_inv++] = i;
+        }
+    }
+    for (int i = 0; i < g.n_nodes; i++) {
+        if (!outer_live[i] || g.nodes[i].kind == FK_IND) continue;
+        if (next_reg >= 14) return false;
+        fixed_reg[i] = next_reg++;
+    }
+    int state_reg[4];
+    for (int k = 0; k < g.n_state; k++) {
+        if (next_reg >= 14) return false;
+        state_reg[k] = next_reg++;
+        fixed_reg[g.state_node[k]] = state_reg[k];
+    }
+    int pool_start = next_reg;
+    if (pool_start > 14) return false; // keep at least 2 temp regs
+
+    // Dry-run register allocation for both AVX2 and SSE2.
+    bool ok_avx2 = fg_emit_outer_step(&g, fixed_reg, state_reg, reach_outer, pool_start, true, true) &&
+                   fg_emit_inner_step(&g, fixed_reg, state_reg, reach_inner, pre_branch, pool_start, 0, true, true);
+    bool ok_sse2 = fg_emit_outer_step(&g, fixed_reg, state_reg, reach_outer, pool_start, false, true) &&
+                   fg_emit_inner_step(&g, fixed_reg, state_reg, reach_inner, pre_branch, pool_start, 0, false, true);
+    if (!ok_avx2 && !ok_sse2) return false;
+
+    int r_i = idx_sym->hw_reg;
+    int r_acc = acc_sym->hw_reg;
+
+    // For 64-bit induction variables, require |i|, |end| <= 2^52 so f64(x) is 100% exact.
+    if (n->type->size == 8) {
+        x_mov_ri(RAX, (uint64_t)(1LL << 52));
+        if (n->type->is_signed) {
+            x_alu_rr(ALU_CMP, 1, r_i, RAX);
+            x_jcc(CC_G, l_cond);
+            x_f7(3, 1, RAX); // -2^52
+            x_alu_rr(ALU_CMP, 1, r_i, RAX);
+            x_jcc(CC_L, l_cond);
+            x_f7(3, 1, RAX); // +2^52
+        }
+        if (hi_imm)                  x_mov_ri(R8, (uint64_t)(int64_t)end_imm);
+        else if (fixed_end_reg >= 0) x_mov_rr(1, R8, fixed_end_reg);
+        else                         x_load(R8, RBP, end_disp);
+        x_alu_rr(ALU_CMP, 1, R8, RAX);
+        x_jcc(n->type->is_signed ? CC_G : CC_A, l_cond);
+    }
+
+    // Evaluate `max_iter` bound into R9; if <= 0, fall back to scalar.
+    gen_expr(cg, caller_bound_node);
+    x_mov_rr(1, R9, RAX);
+    x_test_rr(1, R9, R9);
+    x_jcc(CC_LE, l_cond);
+
+    // R8 = trip_count = end - r_i.
+    if (hi_imm)                  x_mov_ri(R8, (uint64_t)(int64_t)end_imm);
+    else if (fixed_end_reg >= 0) x_mov_rr(1, R8, fixed_end_reg);
+    else                         x_load(R8, RBP, end_disp);
+    x_alu_rr(ALU_SUB, 1, R8, r_i);
+    x_alu_ri(ALU_CMP, 1, R8, ok_sse2 ? 2 : 4);
+    x_jcc(CC_B, l_cond);
+
+    // Allocate aligned stack save area: [RSP+0..159] = XMM6..XMM15, [RSP+160..] = evaluated f64 invariants.
+    int32_t frame_sz = (160 + n_inv * 8 + 15) & ~15;
+    x_alu_ri(ALU_SUB, 1, RSP, frame_sz);
+    for (int k = 0; k < 10; k++) {
+        x_movups_store(RSP, k * 16, XMM6 + k);
+    }
+    // Evaluate all f64 invariants BEFORE modifying any XMM6..XMM15 register!
+    for (int k = 0; k < n_inv; k++) {
+        x_push(R8);
+        x_push(R9);
+        gen_expr(cg, g.nodes[inv_nodes[k]].inv_node);
+        x_pop(R9);
+        x_pop(R8);
+        x_store(RSP, 160 + k * 8, RAX);
+    }
+
+    int l_sse2 = x_label();
+    int l_done = x_label();
+
+    if (ok_avx2) {
+        x_test_rip8(SEC_DATA, cg->avx2_flag_off, 1);
+        x_jcc(CC_E, ok_sse2 ? l_sse2 : l_done);
+        x_mov_rr(1, R11, R8);
+        x_shift_imm(5, 1, R11, 2); // R11 = trip_count / 4
+        x_test_rr(1, R11, R11);
+        x_jcc(CC_E, ok_sse2 ? l_sse2 : l_done);
+
+        static const double ramp4d[4] = {0.0, 1.0, 2.0, 3.0};
+        static const double four4d = 4.0;
+        uint32_t off_ramp4d = add_rdata_bytes(cg, ramp4d, sizeof(ramp4d), 8);
+        uint32_t off_four4d = add_rdata_bytes(cg, &four4d, 8, 8);
+
+        // YMM0 = [f64(i), f64(i+1), f64(i+2), f64(i+3)], YMM1 = total_cnt = 0.
+        x_cvtsi2sd(0, r_i);
+        x_vpbroadcastq_y(0, 0);
+        x_vmovdqu_rip_y(2, SEC_RDATA, off_ramp4d);
+        x_vaddpd_y(0, 0, 2);
+        x_vpxor_y(1, 1, 1);
+
+        // Load hoisted constants & invariants into fixed_reg[i].
+        for (int i = 0; i < g.n_nodes; i++) {
+            if (!need_hoist[i]) continue;
+            if (g.nodes[i].kind == FK_CONST) {
+                uint32_t off = add_f64_const(cg, g.nodes[i].fbits);
+                x_vpbroadcastq_rip_y(fixed_reg[i], SEC_RDATA, off);
+            }
+        }
+        for (int k = 0; k < n_inv; k++) {
+            int id = inv_nodes[k];
+            x_load(RAX, RSP, 160 + k * 8);
+            x_movq_xmm_gpr(fixed_reg[id], RAX);
+            x_vpbroadcastq_y(fixed_reg[id], fixed_reg[id]);
+        }
+
+        int l_avx_outer = x_label();
+        int l_avx_inner = x_label();
+        int l_avx_inner_done = x_label();
+        x_align_loop(16);
+        x_bind(l_avx_outer);
+        fg_emit_outer_step(&g, fixed_reg, state_reg, reach_outer, pool_start, true, false);
+        x_vpcmpeqd_y(2, 2, 2); // YMM2 (active) = all 1s
+        x_mov_rr(1, R10, R9);  // R10 = max_iter
+
+        x_align_loop(16);
+        x_bind(l_avx_inner);
+        fg_emit_inner_step(&g, fixed_reg, state_reg, reach_inner, pre_branch, pool_start, l_avx_inner_done, true, false);
+        x_alu_ri(ALU_SUB, 1, R10, 1);
+        x_jcc(CC_NE, l_avx_inner);
+
+        x_bind(l_avx_inner_done);
+        x_vpbroadcastq_rip_y(2, SEC_RDATA, off_four4d);
+        x_vaddpd_y(0, 0, 2);
+        x_alu_ri(ALU_SUB, 1, R11, 1);
+        x_jcc(CC_NE, l_avx_outer);
+
+        // Horizontal sum of 4 i64 lane counts in YMM1 -> RAX.
+        x_vextracti128(2, 1, 1);
+        x_paddq(1, 2);
+        x_pshufd(2, 1, 0xEE);
+        x_paddq(1, 2);
+        x_movq_gpr_xmm(RAX, 1);
+        x_vzeroupper();
+        x_alu_rr(neg_acc ? ALU_SUB : ALU_ADD, 1, r_acc, RAX);
+        x_mov_rr(1, R10, R8);
+        x_alu_ri(ALU_AND, 1, R10, -4);
+        x_alu_rr(ALU_ADD, 1, r_i, R10);
+        x_jmp(l_done);
+    }
+
+    if (ok_sse2) {
+        x_bind(l_sse2);
+        x_mov_rr(1, R11, R8);
+        x_shift_imm(5, 1, R11, 1); // R11 = trip_count / 2
+
+        static const double ramp2d[2] = {0.0, 1.0};
+        static const double two2d[2]  = {2.0, 2.0};
+        uint32_t off_ramp2d = add_rdata_bytes(cg, ramp2d, sizeof(ramp2d), 8);
+        uint32_t off_two2d  = add_rdata_bytes(cg, two2d,  sizeof(two2d),  8);
+
+        x_cvtsi2sd(0, r_i);
+        x_punpcklqdq(0, 0);
+        x_movdqu_rip(2, SEC_RDATA, off_ramp2d);
+        x_addpd(0, 2);
+        x_pxor(1, 1);
+
+        for (int i = 0; i < g.n_nodes; i++) {
+            if (!need_hoist[i]) continue;
+            if (g.nodes[i].kind == FK_CONST) {
+                uint64_t pair[2] = {g.nodes[i].fbits, g.nodes[i].fbits};
+                uint32_t off = add_rdata_bytes(cg, pair, sizeof(pair), 8);
+                x_movdqu_rip(fixed_reg[i], SEC_RDATA, off);
+            }
+        }
+        for (int k = 0; k < n_inv; k++) {
+            int id = inv_nodes[k];
+            x_load(RAX, RSP, 160 + k * 8);
+            x_movq_xmm_gpr(fixed_reg[id], RAX);
+            x_punpcklqdq(fixed_reg[id], fixed_reg[id]);
+        }
+
+        int l_sse_outer = x_label();
+        int l_sse_inner = x_label();
+        int l_sse_inner_done = x_label();
+        x_align_loop(16);
+        x_bind(l_sse_outer);
+        fg_emit_outer_step(&g, fixed_reg, state_reg, reach_outer, pool_start, false, false);
+        x_pcmpeqd(2, 2); // XMM2 (active) = all 1s
+        x_mov_rr(1, R10, R9);
+
+        x_align_loop(16);
+        x_bind(l_sse_inner);
+        fg_emit_inner_step(&g, fixed_reg, state_reg, reach_inner, pre_branch, pool_start, l_sse_inner_done, false, false);
+        x_alu_ri(ALU_SUB, 1, R10, 1);
+        x_jcc(CC_NE, l_sse_inner);
+
+        x_bind(l_sse_inner_done);
+        x_movdqu_rip(2, SEC_RDATA, off_two2d);
+        x_addpd(0, 2);
+        x_alu_ri(ALU_SUB, 1, R11, 1);
+        x_jcc(CC_NE, l_sse_outer);
+
+        x_pshufd(2, 1, 0xEE);
+        x_paddq(1, 2);
+        x_movq_gpr_xmm(RAX, 1);
+        x_alu_rr(neg_acc ? ALU_SUB : ALU_ADD, 1, r_acc, RAX);
+        x_mov_rr(1, R10, R8);
+        x_alu_ri(ALU_AND, 1, R10, -2);
+        x_alu_rr(ALU_ADD, 1, r_i, R10);
+    }
+
+    x_bind(l_done);
+    for (int k = 0; k < 10; k++) {
+        x_movups_load(XMM6 + k, RSP, k * 16);
+    }
+    x_alu_ri(ALU_ADD, 1, RSP, frame_sz);
 
     if (hi_imm)                  x_alu_ri(ALU_CMP, 1, r_i, end_imm);
     else if (fixed_end_reg >= 0) x_alu_rr(ALU_CMP, 1, r_i, fixed_end_reg);
@@ -2850,8 +5511,12 @@ static void gen_range_loop(CG *cg, Node *n) {
         }
 
         if (cg->num_range_loops < 8) cg->range_loops[cg->num_range_loops++] = n;
-        try_gen_unrolled_slice_sum_loop(cg, n, hi_imm, end_imm, fixed_end_reg, slot_disp(s_end), l_cond, l_brk);
+        if (!try_gen_unrolled_slice_sum_loop(cg, n, hi_imm, end_imm, fixed_end_reg, slot_disp(s_end), l_cond, l_brk) &&
+            !try_gen_vec_arith_reduction_loop(cg, n, hi_imm, end_imm, fixed_end_reg, slot_disp(s_end), l_cond, l_brk)) {
+            try_gen_vec_fp_loop(cg, n, hi_imm, end_imm, fixed_end_reg, slot_disp(s_end), l_cond, l_brk);
+        }
 
+        x_align_loop(16);
         x_bind(l_cond);
         gen_block(cg, n->body);
         if (cg->num_range_loops > 0 && cg->range_loops[cg->num_range_loops - 1] == n) cg->num_range_loops--;
@@ -3042,6 +5707,354 @@ static int count_ast_nodes(Node *n, int limit) {
     return c;
 }
 
+static bool node_has_any_call(Node *n) {
+    if (!n) return false;
+    if (n->kind == N_CALL && n->builtin != B_LEN && n->builtin != B_SIZEOF && n->builtin != B_ALIGNOF) {
+        return true;
+    }
+    if (node_has_any_call(n->lhs) || node_has_any_call(n->rhs) ||
+        node_has_any_call(n->cond) || node_has_any_call(n->body) ||
+        node_has_any_call(n->els) || node_has_any_call(n->lo) ||
+        node_has_any_call(n->hi) || node_has_any_call(n->by) ||
+        node_has_any_call(n->init) || node_has_any_call(n->step)) {
+        return true;
+    }
+    for (int i = 0; i < n->list.len; i++) {
+        if (node_has_any_call(n->list.items[i])) return true;
+    }
+    return false;
+}
+
+static void collect_loop_f64_consts(Node *n, uint64_t out[3], int *cnt) {
+    if (!n || *cnt >= 3) return;
+    // Skip `2.0` in `2.0 * x` / `x * 2.0` since it's reduced to `addsd x, x`.
+    if (n->kind == N_BINARY && n->op == T_STAR && n->type == &ty_f64) {
+        if (is_f64_two(n->lhs)) { collect_loop_f64_consts(n->rhs, out, cnt); return; }
+        if (is_f64_two(n->rhs)) { collect_loop_f64_consts(n->lhs, out, cnt); return; }
+    }
+    uint64_t bits = 0;
+    if (is_direct_xmm_const(n, &bits) && bits != 0) {
+        for (int i = 0; i < *cnt; i++) {
+            if (out[i] == bits) return;
+        }
+        if (*cnt < 3) out[(*cnt)++] = bits;
+        return;
+    }
+    collect_loop_f64_consts(n->lhs, out, cnt);
+    collect_loop_f64_consts(n->rhs, out, cnt);
+    collect_loop_f64_consts(n->cond, out, cnt);
+    collect_loop_f64_consts(n->body, out, cnt);
+    collect_loop_f64_consts(n->els, out, cnt);
+    for (int i = 0; i < n->list.len; i++) {
+        collect_loop_f64_consts(n->list.items[i], out, cnt);
+    }
+}
+
+static int count_sym_writes_check_inc1(Node *n, Symbol *s, bool *only_inc1) {
+    if (!n || !s) return 0;
+    int c = 0;
+    if (n->kind == N_ASSIGN && !n->lhs && n->sym == s) {
+        c = 1;
+        if (!(n->op == T_PLUS_ASSIGN && n->rhs && n->rhs->is_const && n->rhs->cval == 1)) {
+            *only_inc1 = false;
+        }
+    }
+    c += count_sym_writes_check_inc1(n->lhs, s, only_inc1);
+    c += count_sym_writes_check_inc1(n->rhs, s, only_inc1);
+    c += count_sym_writes_check_inc1(n->cond, s, only_inc1);
+    c += count_sym_writes_check_inc1(n->body, s, only_inc1);
+    c += count_sym_writes_check_inc1(n->els, s, only_inc1);
+    for (int i = 0; i < n->list.len; i++) {
+        c += count_sym_writes_check_inc1(n->list.items[i], s, only_inc1);
+    }
+    return c;
+}
+
+static void emit_cold_ret_stubs(CG *cg, bool need_skip_jmp) {
+    if (cg->num_cold_ret_stubs <= cg->cold_stub_base) return;
+    if (need_skip_jmp) {
+        x_jmp(cg->cur_epilogue);
+    }
+    int base = cg->cold_stub_base;
+    int total = cg->num_cold_ret_stubs;
+    // Reset before emitting stubs so stubs themselves don't recurse or skip epilogue jumps wrongly.
+    cg->num_cold_ret_stubs = base;
+    for (int i = base; i < total; i++) {
+        x_bind(cg->cold_ret_stubs[i].label);
+        gen_stmt(cg, cg->cold_ret_stubs[i].ret_stmt);
+    }
+}
+
+// Returns true if `cond` can be evaluated branchlessly into RAX (0 or 1) without clobbering R8.
+static bool can_eval_cond_branchless(CG *cg, Node *cond) {
+    if (!cond) return false;
+    if (cond->kind == N_UNARY && cond->op == T_BANG) {
+        return can_eval_cond_branchless(cg, cond->lhs);
+    }
+    if (cond->kind == N_IDENT && !cond->implicit_slice && cond->sym &&
+        !cond->sym->is_const_alias && cond->sym->hw_reg >= 0 && cond->type == &ty_bool) {
+        return true;
+    }
+    {
+        Node *t = NULL;
+        int cnt = 0;
+        if (analyze_u8_pred(cond, NULL, &t, &cnt, 0) && t && cnt >= 3) {
+            if (t->kind == N_IDENT && !t->implicit_slice && t->sym && !t->sym->is_const_alias && t->sym->hw_reg >= 0) {
+                return true;
+            }
+            MemOp mop;
+            if (match_fast_mem_op(cg, t, &mop) && mop.size == 1) return true;
+        }
+    }
+    {
+        Node *rx = NULL;
+        int64_t lo = 0, hi = 0;
+        if (match_int_range_check(cond, &rx, &lo, &hi) &&
+            rx->kind == N_IDENT && !rx->implicit_slice && rx->sym &&
+            !rx->sym->is_const_alias && rx->sym->hw_reg >= 0) {
+            return true;
+        }
+    }
+    if (cond->kind == N_BINARY && cond->lhs && cond->rhs &&
+        cond->lhs->type && cond->lhs->type->kind != TY_FLOAT && cond->lhs->type != &ty_str &&
+        (cond->op == T_EQ || cond->op == T_NE || cond->op == T_LT ||
+         cond->op == T_LE || cond->op == T_GT || cond->op == T_GE)) {
+        bool lreg = (cond->lhs->kind == N_IDENT && !cond->lhs->implicit_slice && cond->lhs->sym &&
+                     !cond->lhs->sym->is_const_alias && cond->lhs->sym->hw_reg >= 0);
+        bool rreg = (cond->rhs->kind == N_IDENT && !cond->rhs->implicit_slice && cond->rhs->sym &&
+                     !cond->rhs->sym->is_const_alias && cond->rhs->sym->hw_reg >= 0);
+        int32_t imm = 0;
+        if (lreg && (rreg || fits_imm32(cond->rhs, &imm))) return true;
+        if (rreg && fits_imm32(cond->lhs, &imm)) return true;
+        MemOp mop;
+        if (lreg && match_fast_mem_op(cg, cond->rhs, &mop) && mop.size == 8) return true;
+        if (rreg && match_fast_mem_op(cg, cond->lhs, &mop) && mop.size == 8) return true;
+    }
+    return false;
+}
+
+// Evaluates a condition accepted by `can_eval_cond_branchless` into RAX (0 or 1), preserving R8.
+static void gen_cond_into_rax01(CG *cg, Node *cond) {
+    if (cond->kind == N_UNARY && cond->op == T_BANG) {
+        gen_cond_into_rax01(cg, cond->lhs);
+        x_alu_ri(ALU_XOR, 0, RAX, 1);
+        return;
+    }
+    if (cond->kind == N_IDENT && !cond->implicit_slice && cond->sym &&
+        !cond->sym->is_const_alias && cond->sym->hw_reg >= 0 && cond->type == &ty_bool) {
+        x_mov_rr(1, RAX, cond->sym->hw_reg);
+        return;
+    }
+    {
+        Node *t = NULL;
+        uint32_t off = 0;
+        if (match_u8_pred_lut(cg, cond, &t, &off)) {
+            if (t->kind == N_IDENT && !t->implicit_slice && t->sym &&
+                !t->sym->is_const_alias && t->sym->hw_reg >= 0) {
+                x_lea_rip(RCX, SEC_RDATA, off);
+                x_load_sib_sized(RAX, RCX, t->sym->hw_reg, 1, 1, false);
+                return;
+            }
+            MemOp mop;
+            if (match_fast_mem_op(cg, t, &mop) && mop.size == 1) {
+                if (mop.is_sib) x_load_sib_disp_sized(RAX, mop.base, mop.index, mop.scale, mop.disp, 1, false);
+                else            x_load_sized(RAX, mop.base, mop.disp, 1, false);
+                x_lea_rip(RCX, SEC_RDATA, off);
+                x_load_sib_sized(RAX, RCX, RAX, 1, 1, false);
+                return;
+            }
+        }
+    }
+    {
+        Node *rx = NULL;
+        int64_t lo = 0, hi = 0;
+        if (match_int_range_check(cond, &rx, &lo, &hi) &&
+            rx->kind == N_IDENT && !rx->implicit_slice && rx->sym &&
+            !rx->sym->is_const_alias && rx->sym->hw_reg >= 0) {
+            int r = rx->sym->hw_reg;
+            if (lo == 0) {
+                x_alu_ri(ALU_CMP, 1, r, (int32_t)hi);
+            } else {
+                x_lea(RAX, r, (int32_t)(-lo));
+                x_alu_ri(ALU_CMP, 1, RAX, (int32_t)(hi - lo));
+            }
+            x_setcc(CC_BE, RAX);
+            x_movzx8(RAX, RAX);
+            return;
+        }
+    }
+    // Single integer comparison.
+    int cc = CC_E;
+    bool s = cond->lhs->type->is_signed;
+    switch (cond->op) {
+    case T_EQ: cc = CC_E; break;
+    case T_NE: cc = CC_NE; break;
+    case T_LT: cc = s ? CC_L  : CC_B;  break;
+    case T_LE: cc = s ? CC_LE : CC_BE; break;
+    case T_GT: cc = s ? CC_G  : CC_A;  break;
+    case T_GE: cc = s ? CC_GE : CC_AE; break;
+    default: break;
+    }
+    bool lreg = (cond->lhs->kind == N_IDENT && !cond->lhs->implicit_slice && cond->lhs->sym &&
+                 !cond->lhs->sym->is_const_alias && cond->lhs->sym->hw_reg >= 0);
+    bool rreg = (cond->rhs->kind == N_IDENT && !cond->rhs->implicit_slice && cond->rhs->sym &&
+                 !cond->rhs->sym->is_const_alias && cond->rhs->sym->hw_reg >= 0);
+    int32_t imm = 0;
+    if (lreg && rreg) {
+        x_alu_rr(ALU_CMP, 1, cond->lhs->sym->hw_reg, cond->rhs->sym->hw_reg);
+    } else if (lreg && fits_imm32(cond->rhs, &imm)) {
+        if (imm == 0) x_test_rr(1, cond->lhs->sym->hw_reg, cond->lhs->sym->hw_reg);
+        else          x_alu_ri(ALU_CMP, 1, cond->lhs->sym->hw_reg, imm);
+    } else if (rreg && fits_imm32(cond->lhs, &imm)) {
+        x_mov_ri(RCX, (uint64_t)(int64_t)imm);
+        x_alu_rr(ALU_CMP, 1, RCX, cond->rhs->sym->hw_reg);
+    } else if (lreg) {
+        MemOp mop;
+        match_fast_mem_op(cg, cond->rhs, &mop);
+        if (mop.is_sib) x_alu_rm_sib_disp(ALU_CMP, 1, cond->lhs->sym->hw_reg, mop.base, mop.index, mop.scale, mop.disp);
+        else            x_alu_rm(ALU_CMP, 1, cond->lhs->sym->hw_reg, mop.base, mop.disp);
+    } else {
+        MemOp mop;
+        match_fast_mem_op(cg, cond->lhs, &mop);
+        if (mop.is_sib) x_alu_mr_sib_disp(ALU_CMP, 1, mop.base, mop.index, mop.scale, mop.disp, cond->rhs->sym->hw_reg);
+        else            x_alu_mr(ALU_CMP, 1, mop.base, mop.disp, cond->rhs->sym->hw_reg);
+    }
+    x_setcc(cc, RAX);
+    x_movzx8(RAX, RAX);
+}
+
+static bool is_cmov_val(Node *n) {
+    if (!n) return false;
+    if (n->kind == N_BOOL || n->is_const) return true;
+    if (n->kind == N_IDENT && !n->implicit_slice && n->sym &&
+        (n->sym->is_const_alias || n->sym->hw_reg >= 0)) {
+        return true;
+    }
+    return false;
+}
+
+static void load_cmov_val(Node *n, int dst) {
+    if (n->kind == N_BOOL) {
+        x_mov_ri(dst, n->cval ? 1 : 0);
+    } else if (n->is_const) {
+        x_mov_ri(dst, norm_const_i64(n->cval, n->type));
+    } else if (n->sym->is_const_alias) {
+        x_mov_ri(dst, norm_const_i64(n->sym->cval, n->type));
+    } else {
+        x_mov_rr(1, dst, n->sym->hw_reg);
+    }
+}
+
+static bool is_reg_inc1_stmt(Node *st, Symbol **out_sym, bool *out_sub) {
+    if (!st || st->kind != N_ASSIGN || st->lhs || !st->sym ||
+        st->sym->is_const_alias || st->sym->hw_reg < 0 ||
+        !st->sym->type || st->sym->type->kind != TY_INT || st->sym->type->size != 8) {
+        return false;
+    }
+    if ((st->op == T_PLUS_ASSIGN || st->op == T_MINUS_ASSIGN) &&
+        st->rhs && st->rhs->is_const && st->rhs->cval == 1) {
+        *out_sym = st->sym;
+        *out_sub = (st->op == T_MINUS_ASSIGN);
+        return true;
+    }
+    return false;
+}
+
+static bool is_reg_assign_simple(Node *st, Symbol **out_sym, Node **out_val) {
+    if (!st || st->kind != N_ASSIGN || st->lhs || !st->sym || st->op != T_ASSIGN ||
+        st->sym->is_const_alias || st->sym->hw_reg < 0 ||
+        !st->sym->type || st->sym->type->kind == TY_FLOAT || !is_cmov_val(st->rhs)) {
+        return false;
+    }
+    *out_sym = st->sym;
+    *out_val = st->rhs;
+    return true;
+}
+
+// Branchless if-conversion in `--release` using setcc + add/sub and cmovcc.
+static bool try_gen_branchless_if(CG *cg, Node *n) {
+    if (!cg->release || !n->body || n->body->kind != N_BLOCK) return false;
+    if (!can_eval_cond_branchless(cg, n->cond)) return false;
+
+    // Pattern 1: `if cond { r += 1 }` / `if cond { r -= 1 }`
+    if (!n->els && n->body->list.len == 1) {
+        Symbol *s = NULL;
+        bool is_sub = false;
+        if (is_reg_inc1_stmt(n->body->list.items[0], &s, &is_sub)) {
+            gen_cond_into_rax01(cg, n->cond);
+            x_alu_rr(is_sub ? ALU_SUB : ALU_ADD, 1, s->hw_reg, RAX);
+            return true;
+        }
+        // Pattern 2a: `if cond { r = val }`
+        Node *val = NULL;
+        if (is_reg_assign_simple(n->body->list.items[0], &s, &val)) {
+            gen_cond_into_rax01(cg, n->cond);
+            load_cmov_val(val, RCX);
+            x_test_rr(0, RAX, RAX);
+            x_cmovcc(CC_NE, 1, s->hw_reg, RCX);
+            return true;
+        }
+    }
+
+    // Pattern 2b: `if cond { r = a } else { r = b }`
+    if (n->els && n->els->kind == N_BLOCK && n->body->list.len == 1 && n->els->list.len == 1) {
+        Symbol *s1 = NULL, *s2 = NULL;
+        Node *v1 = NULL, *v2 = NULL;
+        if (is_reg_assign_simple(n->body->list.items[0], &s1, &v1) &&
+            is_reg_assign_simple(n->els->list.items[0], &s2, &v2) && s1 == s2) {
+            gen_cond_into_rax01(cg, n->cond);
+            load_cmov_val(v1, RCX);
+            load_cmov_val(v2, RDX);
+            x_test_rr(0, RAX, RAX);
+            x_cmovcc(CC_E, 1, RCX, RDX);
+            x_mov_rr(1, s1->hw_reg, RCX);
+            return true;
+        }
+    }
+
+    // Pattern 3: `if cond { r1 = c1 } else { if cond2 { r2 += 1; r1 = c2 } }`
+    // (Speculative 2-register state-machine if-conversion, e.g. word/token boundary scanners).
+    if (n->els && n->els->kind == N_BLOCK && n->body->list.len == 1 && n->els->list.len == 1 &&
+        n->els->list.items[0]->kind == N_IF && !n->els->list.items[0]->els) {
+        Node *inner = n->els->list.items[0];
+        if (inner->body && inner->body->kind == N_BLOCK && inner->body->list.len == 2 &&
+            can_eval_cond_branchless(cg, inner->cond)) {
+            Symbol *s1 = NULL, *s1b = NULL, *s2 = NULL;
+            Node *c1 = NULL, *c2 = NULL;
+            bool is_sub = false;
+            if (is_reg_assign_simple(n->body->list.items[0], &s1, &c1)) {
+                Node *st0 = inner->body->list.items[0];
+                Node *st1 = inner->body->list.items[1];
+                bool matched = false;
+                if (is_reg_inc1_stmt(st0, &s2, &is_sub) && is_reg_assign_simple(st1, &s1b, &c2) && s1b == s1) {
+                    matched = true;
+                } else if (is_reg_assign_simple(st0, &s1b, &c2) && is_reg_inc1_stmt(st1, &s2, &is_sub) && s1b == s1) {
+                    matched = true;
+                }
+                if (matched && s1 != s2 && s1->hw_reg != s2->hw_reg &&
+                    !node_reads_sym(c1, s1) && !node_reads_sym(c1, s2) &&
+                    !node_reads_sym(c2, s1) && !node_reads_sym(c2, s2)) {
+                    gen_cond_into_rax01(cg, n->cond);
+                    x_mov_rr(1, R8, RAX);                 // R8 = cond (0/1)
+                    gen_cond_into_rax01(cg, inner->cond); // RAX = cond2 (0/1), R8 preserved
+                    x_mov_rr(1, RCX, R8);
+                    x_alu_ri(ALU_XOR, 0, RCX, 1);
+                    x_alu_rr(ALU_AND, 0, RAX, RCX);       // RAX = !cond && cond2
+                    x_alu_rr(is_sub ? ALU_SUB : ALU_ADD, 1, s2->hw_reg, RAX);
+                    load_cmov_val(c2, RCX);
+                    x_test_rr(0, RAX, RAX);
+                    x_cmovcc(CC_NE, 1, s1->hw_reg, RCX);
+                    load_cmov_val(c1, RCX);
+                    x_test_rr(0, R8, R8);
+                    x_cmovcc(CC_NE, 1, s1->hw_reg, RCX);
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 static void gen_stmt(CG *cg, Node *n) {
     switch (n->kind) {
     case N_VAR:
@@ -3105,7 +6118,8 @@ static void gen_stmt(CG *cg, Node *n) {
         } else if (cg->inline_depth == 0 && cg->defers.len > 0) {
             emit_defers_from(cg, 0);
         }
-        if (!(n == cg->last_top_stmt && (cg->inline_depth > 0 || cg->defers.len == 0))) {
+        if (!(n == cg->last_top_stmt && (cg->inline_depth > 0 || cg->defers.len == 0) &&
+              cg->num_cold_ret_stubs == cg->cold_stub_base)) {
             x_jmp(cg->cur_epilogue);
         }
         return;
@@ -3125,6 +6139,36 @@ static void gen_stmt(CG *cg, Node *n) {
         return;
 
     case N_IF: {
+        if (try_gen_branchless_if(cg, n)) {
+            return;
+        }
+        // Direct conditional jump for single-statement control-transfer bodies (`if c { break }`, etc.).
+        if (!n->els && n->body && n->body->kind == N_BLOCK && n->body->list.len == 1) {
+            Node *st = n->body->list.items[0];
+            if (st->kind == N_BREAK && cg->defers.len == st->target->defer_depth) {
+                gen_cond_jump(cg, n->cond, st->target->label_break, true);
+                return;
+            }
+            if (st->kind == N_CONTINUE && cg->defers.len == st->target->defer_depth) {
+                gen_cond_jump(cg, n->cond, st->target->label_continue, true);
+                return;
+            }
+            if (st->kind == N_RETURN && !st->lhs && (cg->inline_depth > 0 || cg->defers.len == 0)) {
+                gen_cond_jump(cg, n->cond, cg->cur_epilogue, true);
+                return;
+            }
+            // Sink early `return expr` out of hot loops so the hot path falls straight through.
+            if (cg->loop_depth > 0 && st->kind == N_RETURN && st->lhs &&
+                (cg->inline_depth > 0 || cg->defers.len == 0) &&
+                cg->num_cold_ret_stubs < 16) {
+                int l_cold = x_label();
+                gen_cond_jump(cg, n->cond, l_cold, true);
+                cg->cold_ret_stubs[cg->num_cold_ret_stubs].label = l_cold;
+                cg->cold_ret_stubs[cg->num_cold_ret_stubs].ret_stmt = st;
+                cg->num_cold_ret_stubs++;
+                return;
+            }
+        }
         int l_else = x_label(), l_end = x_label();
         gen_cond_jump(cg, n->cond, n->els ? l_else : l_end, false);
         gen_block(cg, n->body);
@@ -3140,65 +6184,189 @@ static void gen_stmt(CG *cg, Node *n) {
 
     case N_MATCH: {
         int l_end = x_label();
+        int l_else = n->els ? x_label() : l_end;
         int *l_arms = n->list.len ? xmalloc((size_t)n->list.len * sizeof(int)) : NULL;
+        for (int i = 0; i < n->list.len; i++) l_arms[i] = x_label();
         bool is_tagged_enum = (n->cond->type->kind == TY_ENUM && n->cond->type->is_tagged);
         if (n->cond->type == &ty_str) {
             gen_expr(cg, n->cond); // RAX = ptr, RDX = len
-            x_store(RBP, slot_disp(n->slot_start), RAX);
-            x_store(RBP, slot_disp(n->slot_end), RDX);
+            bool has_long = false;
+            int min_len = INT32_MAX, max_len = -1, total_pats = 0;
             for (int i = 0; i < n->list.len; i++) {
-                l_arms[i] = x_label();
                 Node *arm = n->list.items[i];
                 for (int j = 0; j < arm->list.len; j++) {
-                    Node *pat = arm->list.items[j];
-                    uint32_t off = add_string(cg, pat->str, pat->str_len);
-                    x_load(RCX, RBP, slot_disp(n->slot_start));
-                    x_load(RDX, RBP, slot_disp(n->slot_end));
-                    x_lea_rip(R8, SEC_RDATA, off);
-                    x_mov_ri(R9, (uint64_t)pat->str_len);
-                    x_call(cg->rt_str_eq);
-                    x_test_rr(0, RAX, RAX);
-                    x_jcc(CC_NE, l_arms[i]);
+                    int pl = arm->list.items[j]->str_len;
+                    if (pl > 8) has_long = true;
+                    if (pl < min_len) min_len = pl;
+                    if (pl > max_len) max_len = pl;
+                    total_pats++;
                 }
             }
-        } else if (is_tagged_enum) {
-            gen_expr(cg, n->cond); // RAX = base address of tagged union
-            x_store(RBP, slot_disp(n->slot_start), RAX);
-            x_load_sized(RAX, RAX, 0, 4, true); // RAX = 32-bit variant tag
-            for (int i = 0; i < n->list.len; i++) {
-                l_arms[i] = x_label();
-                Node *arm = n->list.items[i];
-                for (int j = 0; j < arm->list.len; j++) {
-                    Node *pat = arm->list.items[j];
-                    x_alu_ri(ALU_CMP, 1, RAX, (int32_t)pat->cval);
-                    x_jcc(CC_E, l_arms[i]);
+            if (!has_long && total_pats >= 4 && max_len >= min_len && (max_len - min_len) <= 8) {
+                // O(1) length jump-table dispatch + inline 0..8-byte literal compares!
+                x_mov_rr(1, R10, RAX); // R10 = ptr
+                x_mov_rr(1, R11, RDX); // R11 = len
+                int span = max_len - min_len;
+                if (min_len == 0) x_mov_rr(1, RAX, R11);
+                else              x_lea(RAX, R11, -min_len);
+                x_alu_ri(ALU_CMP, 1, RAX, span);
+                x_jcc(CC_A, l_else);
+
+                int l_buckets[9];
+                bool has_bucket[9] = {0};
+                for (int i = 0; i < n->list.len; i++) {
+                    Node *arm = n->list.items[i];
+                    for (int j = 0; j < arm->list.len; j++) {
+                        has_bucket[arm->list.items[j]->str_len - min_len] = true;
+                    }
                 }
+                for (int b = 0; b <= span; b++) {
+                    l_buckets[b] = has_bucket[b] ? x_label() : l_else;
+                }
+                int l_jbase = x_label();
+                buf_align(&cg->strings, 4);
+                uint32_t jtbl_off = (uint32_t)cg->strings.len;
+                for (int b = 0; b <= span; b++) {
+                    uint32_t eoff = (uint32_t)cg->strings.len;
+                    buf_u32(&cg->strings, 0);
+                    add_jtbl_fixup(cg, eoff, l_buckets[b], l_jbase);
+                }
+                x_lea_label(RCX, l_jbase);
+                x_lea_rip(RDX, SEC_RDATA, jtbl_off);
+                x_load_sib_sized(RAX, RDX, RAX, 4, 4, true);
+                x_alu_rr(ALU_ADD, 1, RCX, RAX);
+                x_jmp_reg(RCX);
+                x_bind(l_jbase);
+                for (int b = 0; b <= span; b++) {
+                    if (!has_bucket[b]) continue;
+                    x_bind(l_buckets[b]);
+                    int blen = min_len + b;
+                    for (int i = 0; i < n->list.len; i++) {
+                        Node *arm = n->list.items[i];
+                        for (int j = 0; j < arm->list.len; j++) {
+                            Node *pat = arm->list.items[j];
+                            if (pat->str_len == blen) {
+                                emit_str_lit_cmp_jump(R10, R11, pat->str, blen, l_arms[i], true, true);
+                            }
+                        }
+                    }
+                    x_jmp(l_else);
+                }
+            } else if (!has_long) {
+                x_mov_rr(1, R10, RAX);
+                x_mov_rr(1, R11, RDX);
+                for (int i = 0; i < n->list.len; i++) {
+                    Node *arm = n->list.items[i];
+                    for (int j = 0; j < arm->list.len; j++) {
+                        Node *pat = arm->list.items[j];
+                        emit_str_lit_cmp_jump(R10, R11, pat->str, pat->str_len, l_arms[i], true, false);
+                    }
+                }
+                x_jmp(l_else);
+            } else {
+                x_store(RBP, slot_disp(n->slot_start), RAX);
+                x_store(RBP, slot_disp(n->slot_end), RDX);
+                for (int i = 0; i < n->list.len; i++) {
+                    Node *arm = n->list.items[i];
+                    for (int j = 0; j < arm->list.len; j++) {
+                        Node *pat = arm->list.items[j];
+                        if (pat->str_len <= 8) {
+                            x_load(R10, RBP, slot_disp(n->slot_start));
+                            x_load(R11, RBP, slot_disp(n->slot_end));
+                            emit_str_lit_cmp_jump(R10, R11, pat->str, pat->str_len, l_arms[i], true, false);
+                        } else {
+                            uint32_t off = add_string(cg, pat->str, pat->str_len);
+                            x_load(RCX, RBP, slot_disp(n->slot_start));
+                            x_load(RDX, RBP, slot_disp(n->slot_end));
+                            x_lea_rip(R8, SEC_RDATA, off);
+                            x_mov_ri(R9, (uint64_t)pat->str_len);
+                            x_call(cg->rt_str_eq);
+                            x_test_rr(0, RAX, RAX);
+                            x_jcc(CC_NE, l_arms[i]);
+                        }
+                    }
+                }
+                x_jmp(l_else);
             }
         } else {
             int scrut_reg = RAX;
-            if (n->cond->kind == N_IDENT && !n->cond->implicit_slice && n->cond->sym->hw_reg >= 0) {
+            if (is_tagged_enum) {
+                gen_expr(cg, n->cond); // RAX = base address of tagged union
+                x_store(RBP, slot_disp(n->slot_start), RAX);
+                x_load_sized(RAX, RAX, 0, 4, true); // RAX = 32-bit variant tag
+            } else if (n->cond->kind == N_IDENT && !n->cond->implicit_slice && n->cond->sym->hw_reg >= 0) {
                 scrut_reg = n->cond->sym->hw_reg;
             } else {
                 gen_expr(cg, n->cond);
             }
-            for (int i = 0; i < n->list.len; i++) {
-                l_arms[i] = x_label();
+            // Check if patterns form a dense integer/enum range suitable for an O(1) jump table.
+            int64_t min_v = INT64_MAX, max_v = INT64_MIN;
+            int total_pats = 0;
+            bool all_const = true;
+            for (int i = 0; i < n->list.len && all_const; i++) {
                 Node *arm = n->list.items[i];
                 for (int j = 0; j < arm->list.len; j++) {
                     Node *pat = arm->list.items[j];
-                    int32_t imm32 = 0;
-                    if (fits_imm32(pat, &imm32)) {
-                        x_alu_ri(ALU_CMP, 1, scrut_reg, imm32);
-                    } else {
-                        x_mov_ri(RCX, (uint64_t)(int64_t)pat->cval);
-                        x_alu_rr(ALU_CMP, 1, scrut_reg, RCX);
-                    }
-                    x_jcc(CC_E, l_arms[i]);
+                    int64_t v = (int64_t)pat->cval;
+                    if (v < min_v) min_v = v;
+                    if (v > max_v) max_v = v;
+                    total_pats++;
                 }
             }
+            if (all_const && total_pats >= 4 && max_v >= min_v &&
+                (uint64_t)max_v - (uint64_t)min_v <= 64 &&
+                min_v >= INT32_MIN + 1 && min_v <= INT32_MAX) {
+                int span = (int)((uint64_t)max_v - (uint64_t)min_v);
+                if (min_v == 0) {
+                    if (scrut_reg != RAX) x_mov_rr(1, RAX, scrut_reg);
+                } else {
+                    x_lea(RAX, scrut_reg, (int32_t)(-min_v));
+                }
+                x_alu_ri(ALU_CMP, 1, RAX, span);
+                x_jcc(CC_A, l_else);
+
+                int l_jbase = x_label();
+                int *slot_lbl = xmalloc((size_t)(span + 1) * sizeof(int));
+                for (int k = 0; k <= span; k++) slot_lbl[k] = l_else;
+                for (int i = n->list.len - 1; i >= 0; i--) {
+                    Node *arm = n->list.items[i];
+                    for (int j = 0; j < arm->list.len; j++) {
+                        int k = (int)((int64_t)arm->list.items[j]->cval - min_v);
+                        slot_lbl[k] = l_arms[i];
+                    }
+                }
+                buf_align(&cg->strings, 4);
+                uint32_t jtbl_off = (uint32_t)cg->strings.len;
+                for (int k = 0; k <= span; k++) {
+                    uint32_t eoff = (uint32_t)cg->strings.len;
+                    buf_u32(&cg->strings, 0);
+                    add_jtbl_fixup(cg, eoff, slot_lbl[k], l_jbase);
+                }
+                free(slot_lbl);
+                x_lea_label(RCX, l_jbase);
+                x_lea_rip(RDX, SEC_RDATA, jtbl_off);
+                x_load_sib_sized(RAX, RDX, RAX, 4, 4, true);
+                x_alu_rr(ALU_ADD, 1, RCX, RAX);
+                x_jmp_reg(RCX);
+                x_bind(l_jbase);
+            } else {
+                for (int i = 0; i < n->list.len; i++) {
+                    Node *arm = n->list.items[i];
+                    for (int j = 0; j < arm->list.len; j++) {
+                        Node *pat = arm->list.items[j];
+                        int32_t imm32 = 0;
+                        if (fits_imm32(pat, &imm32)) {
+                            x_alu_ri(ALU_CMP, 1, scrut_reg, imm32);
+                        } else {
+                            x_mov_ri(RCX, (uint64_t)(int64_t)pat->cval);
+                            x_alu_rr(ALU_CMP, 1, scrut_reg, RCX);
+                        }
+                        x_jcc(CC_E, l_arms[i]);
+                    }
+                }
+                x_jmp(l_else);
+            }
         }
-        int l_else = n->els ? x_label() : l_end;
-        x_jmp(l_else);
         for (int i = 0; i < n->list.len; i++) {
             x_bind(l_arms[i]);
             Node *arm = n->list.items[i];
@@ -3242,10 +6410,13 @@ static void gen_stmt(CG *cg, Node *n) {
         n->label_continue = l_top;
         n->label_break    = l_brk;
         n->defer_depth    = cg->defers.len;
+        cg->loop_depth++;
+        x_align_loop(16);
         x_bind(l_top);
         gen_block(cg, n->body);
         x_jmp(l_top);
         x_bind(l_brk);
+        cg->loop_depth--;
         return;
     }
 
@@ -3254,30 +6425,78 @@ static void gen_stmt(CG *cg, Node *n) {
         n->label_continue = l_cond;
         n->label_break    = l_brk;
         n->defer_depth    = cg->defers.len;
+
+        // Hoist up to 3 loop-invariant f64 constants into volatile XMM5..XMM3 inside call-free loops.
+        bool hoisted = false;
+        if (cg->num_hoisted_fconst == 0 && !node_has_any_call(n->cond) && !node_has_any_call(n->body)) {
+            uint64_t fcs[3];
+            int nfc = 0;
+            collect_loop_f64_consts(n->cond, fcs, &nfc);
+            collect_loop_f64_consts(n->body, fcs, &nfc);
+            if (nfc > 0) {
+                for (int i = 0; i < nfc; i++) {
+                    int xr = 5 - i; // XMM5, XMM4, XMM3
+                    x_load_sd_rip(xr, SEC_RDATA, add_f64_const(cg, fcs[i]));
+                    cg->hoisted_fconst[i].bits = fcs[i];
+                    cg->hoisted_fconst[i].xmm  = xr;
+                }
+                cg->num_hoisted_fconst = nfc;
+                cg->xmm_eval_limit = 5 - nfc;
+                hoisted = true;
+            }
+        }
+
+        // Detect safe signed `i32` counter `loop it < bound { ... it += 1 }` (cannot overflow i32).
+        Symbol *saved_no_ovf = cg->no_ovf_inc_sym;
+        if (cg->release && n->cond && n->cond->kind == N_BINARY && n->cond->op == T_LT &&
+            n->cond->lhs->kind == N_IDENT && !n->cond->lhs->implicit_slice &&
+            n->cond->lhs->sym && !n->cond->lhs->sym->is_const_alias &&
+            n->cond->lhs->sym->hw_reg >= 0 && n->cond->lhs->type == &ty_i32 &&
+            n->cond->rhs && n->cond->rhs->type == &ty_i32 &&
+            !n->cond->lhs->sym->addr_taken) {
+            bool only_inc1 = true;
+            if (count_sym_writes_check_inc1(n->body, n->cond->lhs->sym, &only_inc1) == 1 && only_inc1) {
+                cg->no_ovf_inc_sym = n->cond->lhs->sym;
+            }
+        }
+
+        cg->loop_depth++;
         if (count_ast_nodes(n->cond, 16) <= 16) {
             int l_body = x_label();
             gen_cond_jump(cg, n->cond, l_brk, false);
+            x_align_loop(16);
             x_bind(l_body);
             gen_block(cg, n->body);
             x_bind(l_cond);
             gen_cond_jump(cg, n->cond, l_body, true);
             x_bind(l_brk);
         } else {
+            x_align_loop(16);
             x_bind(l_cond);
             gen_cond_jump(cg, n->cond, l_brk, false);
             gen_block(cg, n->body);
             x_jmp(l_cond);
             x_bind(l_brk);
         }
+        cg->loop_depth--;
+        cg->no_ovf_inc_sym = saved_no_ovf;
+        if (hoisted) {
+            cg->num_hoisted_fconst = 0;
+            cg->xmm_eval_limit = 5;
+        }
         return;
     }
 
     case N_LOOP_RANGE:
+        cg->loop_depth++;
         gen_range_loop(cg, n);
+        cg->loop_depth--;
         return;
 
     case N_LOOP_ITER:
+        cg->loop_depth++;
         gen_iter_loop(cg, n);
+        cg->loop_depth--;
         return;
 
     case N_LOOP_C: {
@@ -3286,6 +6505,8 @@ static void gen_stmt(CG *cg, Node *n) {
         n->label_break    = l_brk;
         gen_stmt(cg, n->init);
         n->defer_depth    = cg->defers.len;
+        cg->loop_depth++;
+        x_align_loop(16);
         x_bind(l_cond);
         gen_cond_jump(cg, n->cond, l_brk, false);
         gen_block(cg, n->body);
@@ -3293,6 +6514,7 @@ static void gen_stmt(CG *cg, Node *n) {
         gen_assign(cg, n->step);
         x_jmp(l_cond);
         x_bind(l_brk);
+        cg->loop_depth--;
         return;
     }
 
@@ -3526,7 +6748,18 @@ static bool can_inline_fn(CG *cg, Node *callee) {
     int loop_count = 0;
     bool has_call = false;
     if (!check_inline_body(callee->body, &count, allow_loop, &loop_count, &has_call)) return false;
-    if (loop_count > 0 && has_call) return false;
+    if (loop_count > 0 && has_call) {
+        // Allow fast-path/slow-path helpers whose first statement is an early-return guard
+        // (e.g. `StringBuilder.ensure`, `Vec.reserve`) so callers skip the call on the hot path.
+        bool fast_guard = (callee->body->kind == N_BLOCK && callee->body->list.len >= 2 &&
+                           callee->body->list.items[0]->kind == N_IF &&
+                           !callee->body->list.items[0]->els &&
+                           callee->body->list.items[0]->body &&
+                           callee->body->list.items[0]->body->kind == N_BLOCK &&
+                           callee->body->list.items[0]->body->list.len == 1 &&
+                           callee->body->list.items[0]->body->list.items[0]->kind == N_RETURN);
+        if (!fast_guard) return false;
+    }
     return true;
 }
 
@@ -3717,7 +6950,7 @@ static void gen_inline_call(CG *cg, Node *n, Node *callee) {
                 else            x_load_sd_rip(xr, SEC_RDATA, add_f64_const(cg, fbits));
             } else if (is_direct_xmm_reg(arg)) {
                 x_movsd_rr(xr, arg->sym->xmm_reg);
-            } else if (can_eval_xmm(arg, 0)) {
+            } else if (can_eval_xmm(cg, arg, 0)) {
                 gen_float_xmm(cg, arg, 0);
                 x_movsd_rr(xr, 0);
             } else {
@@ -3813,19 +7046,23 @@ static void gen_inline_call(CG *cg, Node *n, Node *callee) {
         Type *saved_ret_type = cg->cur_ret_type;
         Node *saved_last_top = cg->last_top_stmt;
         Node *saved_top_block = cg->cur_top_block;
+        int saved_cold_base = cg->cold_stub_base;
         int inline_end = x_label();
         cg->cur_epilogue = inline_end;
         cg->cur_ret_type = callee->type;
         cg->cur_top_block = callee->body;
+        cg->cold_stub_base = cg->num_cold_ret_stubs;
         cg->last_top_stmt = (callee->body->list.len > 0)
             ? callee->body->list.items[callee->body->list.len - 1]
             : NULL;
         gen_block(cg, callee->body);
+        emit_cold_ret_stubs(cg, !(cg->last_top_stmt && cg->last_top_stmt->kind == N_RETURN));
         x_bind(inline_end);
         cg->cur_epilogue = saved_epilogue;
         cg->cur_ret_type = saved_ret_type;
         cg->last_top_stmt = saved_last_top;
         cg->cur_top_block = saved_top_block;
+        cg->cold_stub_base = saved_cold_base;
     }
     cg->inline_depth--;
 
@@ -3860,16 +7097,24 @@ static void gen_inline_call(CG *cg, Node *n, Node *callee) {
 }
 
 // ---------------------------------------------------------------------------
-// Loop-weighted callee-saved register allocator (GPR: RBX, R12..R15, RDI, RSI; XMM: XMM6..XMM13)
+// Live-range graph-coloring callee-saved register allocator
+// (GPR: RBX, R12, R14, R15, RDI, RSI, R13; XMM: XMM6..XMM15)
 // ---------------------------------------------------------------------------
 
-typedef VEC(Symbol *) SymVec;
+typedef struct {
+    Symbol *sym;
+    int start;
+    int end;
+    bool defer_live;
+} LiveVar;
 
-static void record_local_sym(SymVec *locals, Symbol *s) {
-    if (!s || s->is_global) return;
-    if (s->kind != SYM_VAR && s->kind != SYM_PARAM) return;
+typedef VEC(LiveVar) LiveVec;
+
+static int find_or_add_live(LiveVec *locals, Symbol *s, int tick) {
+    if (!s || s->is_global) return -1;
+    if (s->kind != SYM_VAR && s->kind != SYM_PARAM) return -1;
     for (int i = 0; i < locals->len; i++) {
-        if (locals->items[i] == s) return;
+        if (locals->items[i].sym == s) return i;
     }
     s->addr_taken   = false;
     s->use_score    = 0;
@@ -3877,19 +7122,39 @@ static void record_local_sym(SymVec *locals, Symbol *s) {
     s->xmm_reg      = -1;
     s->alias_of     = NULL;
     s->known_nonneg = false;
-    vec_push(*locals, s);
+    LiveVar lv = {s, tick, tick, false};
+    vec_push(*locals, lv);
+    return locals->len - 1;
 }
 
-static void add_sym_score(SymVec *locals, Symbol *s, int delta) {
+static void touch_live(LiveVec *locals, Symbol *s, int delta, int *tick, bool in_defer) {
     if (!s || s->is_global) return;
     if (s->kind != SYM_VAR && s->kind != SYM_PARAM) return;
-    record_local_sym(locals, s);
+    (*tick)++;
+    int idx = find_or_add_live(locals, s, *tick);
+    if (idx < 0) return;
     if (s->use_score < 100000000) {
         s->use_score += delta;
     }
+    if (*tick > locals->items[idx].end) {
+        locals->items[idx].end = *tick;
+    }
+    if (in_defer) {
+        locals->items[idx].defer_live = true;
+    }
 }
 
-static void scan_node_vars(SymVec *locals, Node *n, int weight) {
+static void extend_loop_lives(LiveVec *locals, int loop_start, int loop_end) {
+    for (int i = 0; i < locals->len; i++) {
+        if (locals->items[i].start < loop_start && locals->items[i].end >= loop_start) {
+            if (loop_end > locals->items[i].end) {
+                locals->items[i].end = loop_end;
+            }
+        }
+    }
+}
+
+static void scan_node_vars(LiveVec *locals, Node *n, int weight, int *tick, bool in_defer) {
     if (!n) return;
     int loop_w = (weight < 100000) ? weight * 8 : weight;
 
@@ -3900,214 +7165,302 @@ static void scan_node_vars(SymVec *locals, Node *n, int weight) {
             base = base->lhs;
         }
         if (base && base->kind == N_IDENT && base->sym) {
-            record_local_sym(locals, base->sym);
+            (*tick)++;
+            int idx = find_or_add_live(locals, base->sym, *tick);
             base->sym->addr_taken = true;
+            if (idx >= 0 && *tick > locals->items[idx].end) locals->items[idx].end = *tick;
+            if (idx >= 0 && in_defer) locals->items[idx].defer_live = true;
         }
-        scan_node_vars(locals, n->lhs, weight);
+        scan_node_vars(locals, n->lhs, weight, tick, in_defer);
         return;
     }
     case N_IDENT:
-        add_sym_score(locals, n->sym, weight);
+        touch_live(locals, n->sym, weight, tick, in_defer);
         return;
-    case N_VAR:
-        record_local_sym(locals, n->sym);
+    case N_VAR: {
+        // Record declaration BEFORE scanning rhs so `var y = f(x)` makes y interfere with x.
+        (*tick)++;
+        int idx = find_or_add_live(locals, n->sym, *tick);
+        if (idx >= 0 && in_defer) locals->items[idx].defer_live = true;
         if (n->rhs) {
-            add_sym_score(locals, n->sym, weight);
-            scan_node_vars(locals, n->rhs, weight);
-        }
-        return;
-    case N_ASSIGN:
-        if (n->sym) {
-            add_sym_score(locals, n->sym, (n->op == T_ASSIGN ? 1 : 2) * weight);
-        }
-        scan_node_vars(locals, n->lhs, weight);
-        scan_node_vars(locals, n->rhs, weight);
-        return;
-    case N_CALL: {
-        int arg_w = (n->sym && !n->sym->is_extern && n->sym->decl && n->sym->decl->body) ? weight * 2 : weight;
-        scan_node_vars(locals, n->lhs, weight);
-        for (int i = 0; i < n->list.len; i++) {
-            scan_node_vars(locals, n->list.items[i], arg_w);
+            scan_node_vars(locals, n->rhs, weight, tick, in_defer);
+            touch_live(locals, n->sym, weight, tick, in_defer);
         }
         return;
     }
-    case N_LOOP_INF:
-        scan_node_vars(locals, n->body, loop_w);
+    case N_ASSIGN:
+        scan_node_vars(locals, n->lhs, weight, tick, in_defer);
+        scan_node_vars(locals, n->rhs, weight, tick, in_defer);
+        if (n->sym) {
+            touch_live(locals, n->sym, (n->op == T_ASSIGN ? 1 : 2) * weight, tick, in_defer);
+        }
         return;
-    case N_LOOP_COND:
-        scan_node_vars(locals, n->cond, loop_w);
-        scan_node_vars(locals, n->body, loop_w);
+    case N_DEFER:
+        scan_node_vars(locals, n->body, weight, tick, true);
         return;
-    case N_LOOP_RANGE:
-        scan_node_vars(locals, n->lo, weight);
-        scan_node_vars(locals, n->hi, loop_w);
-        scan_node_vars(locals, n->by, weight);
-        add_sym_score(locals, n->sym, 2 * loop_w);
-        scan_node_vars(locals, n->body, loop_w);
-        return;
-    case N_LOOP_ITER:
-        scan_node_vars(locals, n->lhs, weight);
-        add_sym_score(locals, n->sym, loop_w);
-        if (n->sym2) add_sym_score(locals, n->sym2, loop_w);
-        scan_node_vars(locals, n->body, loop_w);
-        return;
-    case N_LOOP_C:
-        scan_node_vars(locals, n->init, weight);
-        scan_node_vars(locals, n->cond, loop_w);
-        scan_node_vars(locals, n->step, loop_w);
-        scan_node_vars(locals, n->body, loop_w);
-        return;
-    default:
-        scan_node_vars(locals, n->lhs, weight);
-        scan_node_vars(locals, n->rhs, weight);
-        scan_node_vars(locals, n->cond, weight);
-        scan_node_vars(locals, n->body, weight);
-        scan_node_vars(locals, n->els, weight);
-        scan_node_vars(locals, n->lo, weight);
-        scan_node_vars(locals, n->hi, weight);
+    case N_MATCH_ARM: {
+        if (n->sym) {
+            (*tick)++;
+            int idx = find_or_add_live(locals, n->sym, *tick);
+            if (idx >= 0 && in_defer) locals->items[idx].defer_live = true;
+            touch_live(locals, n->sym, weight, tick, in_defer);
+        }
         for (int i = 0; i < n->list.len; i++) {
-            scan_node_vars(locals, n->list.items[i], weight);
+            scan_node_vars(locals, n->list.items[i], weight, tick, in_defer);
+        }
+        scan_node_vars(locals, n->body, weight, tick, in_defer);
+        return;
+    }
+    case N_CALL: {
+        int arg_w = (n->sym && !n->sym->is_extern && n->sym->decl && n->sym->decl->body) ? weight * 2 : weight;
+        scan_node_vars(locals, n->lhs, weight, tick, in_defer);
+        for (int i = 0; i < n->list.len; i++) {
+            scan_node_vars(locals, n->list.items[i], arg_w, tick, in_defer);
+        }
+        return;
+    }
+    case N_LOOP_INF: {
+        int lstart = *tick + 1;
+        scan_node_vars(locals, n->body, loop_w, tick, in_defer);
+        extend_loop_lives(locals, lstart, *tick);
+        return;
+    }
+    case N_LOOP_COND: {
+        int lstart = *tick + 1;
+        scan_node_vars(locals, n->cond, loop_w, tick, in_defer);
+        scan_node_vars(locals, n->body, loop_w, tick, in_defer);
+        extend_loop_lives(locals, lstart, *tick);
+        return;
+    }
+    case N_LOOP_RANGE: {
+        scan_node_vars(locals, n->lo, weight, tick, in_defer);
+        scan_node_vars(locals, n->by, weight, tick, in_defer);
+        int lstart = *tick + 1;
+        scan_node_vars(locals, n->hi, loop_w, tick, in_defer);
+        touch_live(locals, n->sym, 2 * loop_w, tick, in_defer);
+        scan_node_vars(locals, n->body, loop_w, tick, in_defer);
+        // Loop var is also updated & compared at l_cont.
+        touch_live(locals, n->sym, 0, tick, in_defer);
+        extend_loop_lives(locals, lstart, *tick);
+        return;
+    }
+    case N_LOOP_ITER: {
+        scan_node_vars(locals, n->lhs, weight, tick, in_defer);
+        int lstart = *tick + 1;
+        touch_live(locals, n->sym, loop_w, tick, in_defer);
+        if (n->sym2) touch_live(locals, n->sym2, loop_w, tick, in_defer);
+        scan_node_vars(locals, n->body, loop_w, tick, in_defer);
+        touch_live(locals, n->sym, 0, tick, in_defer);
+        if (n->sym2) touch_live(locals, n->sym2, 0, tick, in_defer);
+        extend_loop_lives(locals, lstart, *tick);
+        return;
+    }
+    case N_LOOP_C: {
+        scan_node_vars(locals, n->init, weight, tick, in_defer);
+        int lstart = *tick + 1;
+        scan_node_vars(locals, n->cond, loop_w, tick, in_defer);
+        scan_node_vars(locals, n->body, loop_w, tick, in_defer);
+        scan_node_vars(locals, n->step, loop_w, tick, in_defer);
+        extend_loop_lives(locals, lstart, *tick);
+        return;
+    }
+    default:
+        scan_node_vars(locals, n->lhs, weight, tick, in_defer);
+        scan_node_vars(locals, n->rhs, weight, tick, in_defer);
+        scan_node_vars(locals, n->cond, weight, tick, in_defer);
+        scan_node_vars(locals, n->body, weight, tick, in_defer);
+        scan_node_vars(locals, n->els, weight, tick, in_defer);
+        scan_node_vars(locals, n->lo, weight, tick, in_defer);
+        scan_node_vars(locals, n->hi, weight, tick, in_defer);
+        for (int i = 0; i < n->list.len; i++) {
+            scan_node_vars(locals, n->list.items[i], weight, tick, in_defer);
         }
         return;
     }
 }
 
-static int alloc_fn_regs(Node *fn, int out_regs[7], int out_xmms[8], int *out_num_xmm) {
-    static const int callee_regs[7] = {RBX, R12, R13, R14, R15, RDI, RSI};
-    static const int callee_xmms[8] = {XMM6, XMM7, XMM8, XMM9, XMM10, XMM11, XMM12, XMM13};
-    SymVec locals = {0};
-    for (int i = 0; i < fn->list.len; i++) {
-        record_local_sym(&locals, fn->list.items[i]->sym);
-    }
-    scan_node_vars(&locals, fn->body, 1);
+static bool lives_overlap(LiveVar a, LiveVar b) {
+    return a.start <= b.end && b.start <= a.end;
+}
 
-    int nxmm = 0;
-    for (int k = 0; k < 8; k++) {
-        Symbol *best = NULL;
-        for (int i = 0; i < locals.len; i++) {
-            Symbol *s = locals.items[i];
-            if (s->xmm_reg >= 0 || s->addr_taken || s->use_score < 2) continue;
-            if (s->type != &ty_f64) continue;
-            if (!best || s->use_score > best->use_score) best = s;
+static int alloc_fn_regs(Node *fn, int out_regs[7], int out_xmms[10], int *out_num_xmm) {
+    // Put R13 last so base-register SIB addressing avoids mandatory disp8=0 encoding.
+    static const int callee_regs[7]  = {RBX, R12, R14, R15, RDI, RSI, R13};
+    static const int callee_xmms[10] = {XMM6, XMM7, XMM8, XMM9, XMM10, XMM11, XMM12, XMM13, XMM14, XMM15};
+
+    LiveVec locals = {0};
+    for (int i = 0; i < fn->list.len; i++) {
+        find_or_add_live(&locals, fn->list.items[i]->sym, 0);
+    }
+    int tick = 1;
+    scan_node_vars(&locals, fn->body, 1, &tick, false);
+    for (int i = 0; i < locals.len; i++) {
+        if (locals.items[i].defer_live) {
+            locals.items[i].end = tick + 1;
         }
-        if (!best) break;
-        best->xmm_reg = callee_xmms[k];
-        out_xmms[nxmm++] = callee_xmms[k];
+    }
+
+    // Build sorted candidate index lists by descending use_score.
+    int nloc = locals.len;
+    int *order = nloc ? xmalloc((size_t)nloc * sizeof(int)) : NULL;
+    for (int i = 0; i < nloc; i++) order[i] = i;
+    for (int i = 1; i < nloc; i++) {
+        int key = order[i];
+        int kscore = locals.items[key].sym->use_score;
+        int j = i - 1;
+        while (j >= 0 && locals.items[order[j]].sym->use_score < kscore) {
+            order[j + 1] = order[j];
+            j--;
+        }
+        order[j + 1] = key;
+    }
+
+    // Greedy graph coloring for f64 XMM registers (XMM6..XMM15).
+    bool used_xmm[10] = {0};
+    for (int oi = 0; oi < nloc; oi++) {
+        int idx = order[oi];
+        Symbol *s = locals.items[idx].sym;
+        if (s->addr_taken || s->use_score < 2 || s->type != &ty_f64) continue;
+        for (int k = 0; k < 10; k++) {
+            int reg = callee_xmms[k];
+            bool conflict = false;
+            for (int j = 0; j < nloc; j++) {
+                if (locals.items[j].sym->xmm_reg == reg &&
+                    lives_overlap(locals.items[idx], locals.items[j])) {
+                    conflict = true;
+                    break;
+                }
+            }
+            if (!conflict) {
+                s->xmm_reg = reg;
+                used_xmm[k] = true;
+                break;
+            }
+        }
+    }
+    int nxmm = 0;
+    for (int k = 0; k < 10; k++) {
+        if (used_xmm[k]) out_xmms[nxmm++] = callee_xmms[k];
     }
     *out_num_xmm = nxmm;
 
-    int n_alloc = 0;
-    for (int k = 0; k < 7; k++) {
-        Symbol *best = NULL;
-        for (int i = 0; i < locals.len; i++) {
-            Symbol *s = locals.items[i];
-            if (s->xmm_reg >= 0 || s->hw_reg >= 0 || s->addr_taken || s->use_score < 2) continue;
-            Type *t = s->type;
-            if (!t || (t->kind != TY_INT && !(t->kind == TY_ENUM && !t->is_tagged) &&
-                       t->kind != TY_BOOL && t->kind != TY_FLOAT && t->kind != TY_PTR &&
-                       t->kind != TY_FN &&
-                       t->kind != TY_SLICE && t != &ty_str)) continue;
-            if (!best || s->use_score > best->use_score) {
-                best = s;
+    // Greedy graph coloring for GPRs (RBX, R12, R14, R15, RDI, RSI, R13).
+    bool used_gpr[7] = {0};
+    for (int oi = 0; oi < nloc; oi++) {
+        int idx = order[oi];
+        Symbol *s = locals.items[idx].sym;
+        if (s->xmm_reg >= 0 || s->addr_taken || s->use_score < 2) continue;
+        Type *t = s->type;
+        if (!t || (t->kind != TY_INT && !(t->kind == TY_ENUM && !t->is_tagged) &&
+                   t->kind != TY_BOOL && t->kind != TY_FLOAT && t->kind != TY_PTR &&
+                   t->kind != TY_FN &&
+                   t->kind != TY_SLICE && t != &ty_str)) continue;
+        for (int k = 0; k < 7; k++) {
+            int reg = callee_regs[k];
+            bool conflict = false;
+            for (int j = 0; j < nloc; j++) {
+                if (locals.items[j].sym->hw_reg == reg &&
+                    lives_overlap(locals.items[idx], locals.items[j])) {
+                    conflict = true;
+                    break;
+                }
+            }
+            if (!conflict) {
+                s->hw_reg = reg;
+                used_gpr[k] = true;
+                break;
             }
         }
-        if (!best) break;
-        best->hw_reg = callee_regs[k];
-        out_regs[n_alloc++] = callee_regs[k];
     }
+    int n_alloc = 0;
+    for (int k = 0; k < 7; k++) {
+        if (used_gpr[k]) out_regs[n_alloc++] = callee_regs[k];
+    }
+
+    free(order);
     free(locals.items);
     return n_alloc;
 }
 
-static bool node_has_inline_call(CG *cg, Node *n) {
-    if (!n) return false;
-    if (n->kind == N_CALL && n->sym && !n->sym->is_extern && can_inline_fn(cg, n->sym->decl)) {
-        return true;
-    }
-    if (node_has_inline_call(cg, n->lhs)) return true;
-    if (node_has_inline_call(cg, n->rhs)) return true;
-    if (node_has_inline_call(cg, n->cond)) return true;
-    if (node_has_inline_call(cg, n->body)) return true;
-    if (node_has_inline_call(cg, n->els)) return true;
-    if (node_has_inline_call(cg, n->lo)) return true;
-    if (node_has_inline_call(cg, n->hi)) return true;
-    if (node_has_inline_call(cg, n->by)) return true;
-    if (node_has_inline_call(cg, n->init)) return true;
-    if (node_has_inline_call(cg, n->step)) return true;
-    for (int i = 0; i < n->list.len; i++) {
-        if (node_has_inline_call(cg, n->list.items[i])) return true;
-    }
-    return false;
-}
-
-static bool node_has_range_loop(Node *n) {
-    if (!n) return false;
-    if (n->kind == N_LOOP_RANGE) return true;
-    if (node_has_range_loop(n->lhs) || node_has_range_loop(n->rhs) ||
-        node_has_range_loop(n->cond) || node_has_range_loop(n->body) ||
-        node_has_range_loop(n->els) || node_has_range_loop(n->lo) ||
-        node_has_range_loop(n->hi) || node_has_range_loop(n->by) ||
-        node_has_range_loop(n->init) || node_has_range_loop(n->step)) {
-        return true;
-    }
-    for (int i = 0; i < n->list.len; i++) {
-        if (node_has_range_loop(n->list.items[i])) return true;
-    }
-    return false;
-}
-
-static bool node_uses_f64(Node *n, int depth) {
-    if (!n || depth > 2) return false;
-    if (n->type == &ty_f64) return true;
-    if (n->kind == N_VAR && n->sym && n->sym->type == &ty_f64) return true;
-    if (n->kind == N_CALL && n->sym && !n->sym->is_extern && n->sym->decl && n->sym->decl->body) {
+static void count_callee_reg_demand(Node *n, int depth, int *gprs, int *xmms) {
+    if (!n || depth > 2) return;
+    if (n->kind == N_VAR && n->sym && is_reg_scalar_type(n->sym->type)) {
+        if (n->sym->type == &ty_f64) (*xmms)++;
+        else                         (*gprs)++;
+    } else if (n->kind == N_LOOP_RANGE) {
+        (*gprs) += 2; // loop var + optional end reg
+    } else if (n->kind == N_CALL && n->sym && !n->sym->is_extern && n->sym->decl && n->sym->decl->body && depth < 2) {
         Node *callee = n->sym->decl;
         for (int i = 0; i < callee->list.len; i++) {
-            if (callee->list.items[i]->sym && callee->list.items[i]->sym->type == &ty_f64) return true;
+            Symbol *ps = callee->list.items[i]->sym;
+            if (ps && is_reg_scalar_type(ps->type)) {
+                if (ps->type == &ty_f64) (*xmms)++;
+                else                     (*gprs)++;
+            }
         }
-        if (node_uses_f64(callee->body, depth + 1)) return true;
+        count_callee_reg_demand(callee->body, depth + 1, gprs, xmms);
     }
-    if (node_uses_f64(n->lhs, depth) || node_uses_f64(n->rhs, depth) ||
-        node_uses_f64(n->cond, depth) || node_uses_f64(n->body, depth) ||
-        node_uses_f64(n->els, depth) || node_uses_f64(n->lo, depth) ||
-        node_uses_f64(n->hi, depth) || node_uses_f64(n->by, depth) ||
-        node_uses_f64(n->init, depth) || node_uses_f64(n->step, depth)) {
-        return true;
-    }
+    count_callee_reg_demand(n->lhs, depth, gprs, xmms);
+    count_callee_reg_demand(n->rhs, depth, gprs, xmms);
+    count_callee_reg_demand(n->cond, depth, gprs, xmms);
+    count_callee_reg_demand(n->body, depth, gprs, xmms);
+    count_callee_reg_demand(n->els, depth, gprs, xmms);
+    count_callee_reg_demand(n->lo, depth, gprs, xmms);
+    count_callee_reg_demand(n->hi, depth, gprs, xmms);
+    count_callee_reg_demand(n->by, depth, gprs, xmms);
+    count_callee_reg_demand(n->init, depth, gprs, xmms);
+    count_callee_reg_demand(n->step, depth, gprs, xmms);
     for (int i = 0; i < n->list.len; i++) {
-        if (node_uses_f64(n->list.items[i], depth)) return true;
+        count_callee_reg_demand(n->list.items[i], depth, gprs, xmms);
     }
-    return false;
 }
 
-static bool node_needs_xmm_inline(CG *cg, Node *n) {
-    if (!n) return false;
+static void scan_extra_reg_demand(CG *cg, Node *n, int range_depth, int *max_gpr, int *max_xmm) {
+    if (!n) return;
+    if (n->kind == N_LOOP_RANGE) {
+        int rd = range_depth + 1;
+        if (rd > *max_gpr) *max_gpr = rd;
+        scan_extra_reg_demand(cg, n->lo, range_depth, max_gpr, max_xmm);
+        scan_extra_reg_demand(cg, n->hi, range_depth, max_gpr, max_xmm);
+        scan_extra_reg_demand(cg, n->by, range_depth, max_gpr, max_xmm);
+        scan_extra_reg_demand(cg, n->body, rd, max_gpr, max_xmm);
+        return;
+    }
     if (n->kind == N_CALL && n->sym && !n->sym->is_extern && can_inline_fn(cg, n->sym->decl)) {
         Node *callee = n->sym->decl;
-        if (callee->type == &ty_f64) return true;
+        int cgpr = range_depth;
+        int cxmm = 0;
         for (int i = 0; i < callee->list.len; i++) {
-            if (callee->list.items[i]->sym && callee->list.items[i]->sym->type == &ty_f64) return true;
+            Symbol *ps = callee->list.items[i]->sym;
+            if (ps && is_reg_scalar_type(ps->type)) {
+                if (ps->type == &ty_f64) cxmm++;
+                else                     cgpr++;
+            }
         }
-        if (node_uses_f64(callee->body, 0)) return true;
+        count_callee_reg_demand(callee->body, 1, &cgpr, &cxmm);
+        if (cgpr > *max_gpr) *max_gpr = cgpr;
+        if (cxmm > *max_xmm) *max_xmm = cxmm;
     }
-    if (node_needs_xmm_inline(cg, n->lhs) || node_needs_xmm_inline(cg, n->rhs) ||
-        node_needs_xmm_inline(cg, n->cond) || node_needs_xmm_inline(cg, n->body) ||
-        node_needs_xmm_inline(cg, n->els) || node_needs_xmm_inline(cg, n->lo) ||
-        node_needs_xmm_inline(cg, n->hi) || node_needs_xmm_inline(cg, n->by) ||
-        node_needs_xmm_inline(cg, n->init) || node_needs_xmm_inline(cg, n->step)) {
-        return true;
-    }
+    scan_extra_reg_demand(cg, n->lhs, range_depth, max_gpr, max_xmm);
+    scan_extra_reg_demand(cg, n->rhs, range_depth, max_gpr, max_xmm);
+    scan_extra_reg_demand(cg, n->cond, range_depth, max_gpr, max_xmm);
+    scan_extra_reg_demand(cg, n->body, range_depth, max_gpr, max_xmm);
+    scan_extra_reg_demand(cg, n->els, range_depth, max_gpr, max_xmm);
+    scan_extra_reg_demand(cg, n->lo, range_depth, max_gpr, max_xmm);
+    scan_extra_reg_demand(cg, n->hi, range_depth, max_gpr, max_xmm);
+    scan_extra_reg_demand(cg, n->by, range_depth, max_gpr, max_xmm);
+    scan_extra_reg_demand(cg, n->init, range_depth, max_gpr, max_xmm);
+    scan_extra_reg_demand(cg, n->step, range_depth, max_gpr, max_xmm);
     for (int i = 0; i < n->list.len; i++) {
-        if (node_needs_xmm_inline(cg, n->list.items[i])) return true;
+        scan_extra_reg_demand(cg, n->list.items[i], range_depth, max_gpr, max_xmm);
     }
-    return false;
 }
 
 static void gen_fn(CG *cg, Node *fn) {
-    static const int callee_regs[7] = {RBX, R12, R13, R14, R15, RDI, RSI};
-    static const int callee_xmms[8] = {XMM6, XMM7, XMM8, XMM9, XMM10, XMM11, XMM12, XMM13};
+    static const int callee_regs[7]  = {RBX, R12, R14, R15, RDI, RSI, R13};
+    static const int callee_xmms[10] = {XMM6, XMM7, XMM8, XMM9, XMM10, XMM11, XMM12, XMM13, XMM14, XMM15};
     int saved_regs[7];
-    int saved_xmms[8];
+    int saved_xmms[10];
     int num_saved_xmm = 0;
     int num_saved = alloc_fn_regs(fn, saved_regs, saved_xmms, &num_saved_xmm);
 
@@ -4116,19 +7469,26 @@ static void gen_fn(CG *cg, Node *fn) {
     cg->scratch_depth = 0;
     cg->num_free_callee = 0;
     cg->num_free_xmm = 0;
-    if (num_saved < 7 && (node_has_inline_call(cg, fn->body) || node_has_range_loop(fn->body))) {
-        for (int k = num_saved; k < 7; k++) {
+
+    int extra_gpr = 0, extra_xmm = 0;
+    scan_extra_reg_demand(cg, fn->body, 0, &extra_gpr, &extra_xmm);
+    if (num_saved < 7 && extra_gpr > 0) {
+        int want = num_saved + extra_gpr;
+        if (want > 7) want = 7;
+        for (int k = num_saved; k < want; k++) {
             saved_regs[k] = callee_regs[k];
             cg->free_callee_regs[cg->num_free_callee++] = callee_regs[k];
         }
-        num_saved = 7;
+        num_saved = want;
     }
-    if (num_saved_xmm < 8 && node_needs_xmm_inline(cg, fn->body)) {
-        for (int k = num_saved_xmm; k < 8; k++) {
+    if (num_saved_xmm < 10 && extra_xmm > 0) {
+        int want = num_saved_xmm + extra_xmm;
+        if (want > 10) want = 10;
+        for (int k = num_saved_xmm; k < want; k++) {
             saved_xmms[k] = callee_xmms[k];
             cg->free_xmm_regs[cg->num_free_xmm++] = callee_xmms[k];
         }
-        num_saved_xmm = 8;
+        num_saved_xmm = want;
     }
 
     x_bind(fn->sym->label);
@@ -4148,6 +7508,12 @@ static void gen_fn(CG *cg, Node *fn) {
     cg->max_temp_depth = 0;
     cg->max_out_stack_args = 0;
     cg->defers.len = 0;
+    cg->loop_depth = 0;
+    cg->num_cold_ret_stubs = 0;
+    cg->cold_stub_base = 0;
+    cg->num_hoisted_fconst = 0;
+    cg->xmm_eval_limit = 5;
+    cg->no_ovf_inc_sym = NULL;
 
     // Save allocated non-volatile GPRs (RBX, R12..R15, RDI, RSI) and XMMs (XMM6..XMM13).
     for (int k = 0; k < num_saved; k++) {
@@ -4191,6 +7557,7 @@ static void gen_fn(CG *cg, Node *fn) {
 
     gen_block(cg, fn->body);
     cg->cur_top_block = NULL;
+    emit_cold_ret_stubs(cg, !(cg->last_top_stmt && cg->last_top_stmt->kind == N_RETURN));
 
     x_bind(cg->cur_epilogue);
     for (int k = 0; k < num_saved_xmm; k++) {
@@ -4470,11 +7837,21 @@ static void emit_runtime(CG *cg) {
 
     // rt_str_eq(rcx = ptr1, rdx = len1, r8 = ptr2, r9 = len2) -> rax = 1 if equal, 0 otherwise.
     x_bind(cg->rt_str_eq);
-    int seq_true = x_label(), seq_false = x_label(), seq_loop = x_label();
+    int seq_true = x_label(), seq_false = x_label(), seq_qloop = x_label(), seq_loop = x_label();
     x_alu_rr(ALU_CMP, 1, RDX, R9);
     x_jcc(CC_NE, seq_false);
     x_alu_rr(ALU_CMP, 1, RCX, R8);
     x_jcc(CC_E, seq_true);
+    x_bind(seq_qloop);
+    x_alu_ri(ALU_CMP, 1, RDX, 8);
+    x_jcc(CC_B, seq_loop);
+    x_load(RAX, RCX, 0);
+    x_alu_rm(ALU_CMP, 1, RAX, R8, 0);
+    x_jcc(CC_NE, seq_false);
+    x_alu_ri(ALU_ADD, 1, RCX, 8);
+    x_alu_ri(ALU_ADD, 1, R8, 8);
+    x_alu_ri(ALU_SUB, 1, RDX, 8);
+    x_jmp(seq_qloop);
     x_bind(seq_loop);
     x_test_rr(1, RDX, RDX);
     x_jcc(CC_E, seq_true);
@@ -4518,8 +7895,10 @@ Image codegen(Program *prog, bool release) {
     CG cg = {0};
     cg.release = release;
 
-    // Layout .data: [0..8) = stdout handle, followed by global variables.
+    // Layout .data: [0..8) = stdout handle, [8..16) = CPUID AVX2 flag, followed by global variables.
     cg.stdout_off = 0;
+    buf_u64(&cg.data, 0);
+    cg.avx2_flag_off = (uint32_t)cg.data.len;
     buf_u64(&cg.data, 0);
     for (int i = 0; i < prog->globals.len; i++) {
         Symbol *g = prog->globals.items[i];
@@ -4570,17 +7949,50 @@ Image codegen(Program *prog, bool release) {
         gen_fn(&cg, prog->fns.items[i]);
     }
 
-    // Program entry point `_start`: cache stdout handle, call `main()`, ExitProcess(0).
+    // Program entry point `_start`: cache stdout handle, detect AVX2, call `main()`, ExitProcess(0).
     uint32_t entry = x_here();
     x_alu_ri(ALU_SUB, 1, RSP, 40); // align stack to 16 bytes + 32-byte shadow space
     x_mov_ri(RCX, (uint64_t)(uint32_t)-11); // STD_OUTPUT_HANDLE
     x_call_import(IMP_GETSTDHANDLE);
     x_store_rip(SEC_DATA, cg.stdout_off, RAX);
+
+    // Runtime CPUID check for OS+CPU AVX2 support -> byte at [rip + avx2_flag_off].
+    int l_no_avx2 = x_label();
+    x_mov_ri(RAX, 0);
+    x_cpuid();
+    x_alu_ri(ALU_CMP, 0, RAX, 7);
+    x_jcc(CC_B, l_no_avx2);
+    x_mov_ri(RAX, 1);
+    x_cpuid();
+    x_alu_ri(ALU_AND, 0, RCX, 0x18000000); // OSXSAVE (27) + AVX (28)
+    x_alu_ri(ALU_CMP, 0, RCX, 0x18000000);
+    x_jcc(CC_NE, l_no_avx2);
+    x_mov_ri(RCX, 0);
+    x_xgetbv();
+    x_alu_ri(ALU_AND, 0, RAX, 6);          // XMM (1) + YMM (2) OS state enabled
+    x_alu_ri(ALU_CMP, 0, RAX, 6);
+    x_jcc(CC_NE, l_no_avx2);
+    x_mov_ri(RAX, 7);
+    x_mov_ri(RCX, 0);
+    x_cpuid();
+    x_alu_ri(ALU_AND, 0, RBX, 0x20);       // AVX2 (EBX bit 5)
+    x_jcc(CC_E, l_no_avx2);
+    x_mov_ri(RAX, 1);
+    x_store8_rip(SEC_DATA, cg.avx2_flag_off, RAX);
+    x_bind(l_no_avx2);
+
     x_call(prog->main_fn->label);
     x_mov_ri(RCX, 0);
     x_call_import(IMP_EXITPROCESS);
 
     x_resolve_labels();
+    for (int i = 0; i < cg.num_jtbl_fixups; i++) {
+        int tpos = x_label_pos(cg.jtbl_fixups[i].target_label);
+        int bpos = x_label_pos(cg.jtbl_fixups[i].base_label);
+        if (tpos < 0 || bpos < 0) die("internal error: unbound jump table label");
+        buf_put_u32(&cg.strings, cg.jtbl_fixups[i].rdata_off, (uint32_t)(int32_t)(tpos - bpos));
+    }
+    free(cg.jtbl_fixups);
 
     Image img = {0};
     img.text            = A.code;

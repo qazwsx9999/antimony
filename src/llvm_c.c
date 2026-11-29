@@ -19,6 +19,13 @@ typedef struct {
 } LlvmStrLit;
 
 typedef struct {
+    const char *name;
+    const char *ret_ty;
+    int nargs;
+    const char **param_tys;
+} LlvmDirectExt;
+
+typedef struct {
     const char *op;
     const char *ty;
 } LlvmVal;
@@ -31,6 +38,7 @@ typedef struct {
     Program *prog;
     bool release;
     TargetOs target;
+    uint32_t used_intrinsics;
     int tmp_id;
     int lbl_id;
     int str_id;
@@ -40,8 +48,123 @@ typedef struct {
     int slot_cap;
     VEC(Node *) defers;
     VEC(LlvmStrLit) str_lits;
+    VEC(LlvmDirectExt) direct_exts;
     VEC(char *) pool;
 } LlvmGen;
+
+typedef enum {
+    INTR_NONE = 0,
+    INTR_SQRT_F64,
+    INTR_FABS_F64,
+    INTR_FLOOR_F64,
+    INTR_CEIL_F64,
+    INTR_SIN_F64,
+    INTR_COS_F64,
+    INTR_EXP_F64,
+    INTR_LOG_F64,
+    INTR_LOG10_F64,
+    INTR_POW_F64,
+    INTR_COPYSIGN_F64,
+    INTR_SQRT_F32,
+    INTR_SIN_F32,
+    INTR_COS_F32,
+    INTR_FLOOR_F32,
+    INTR_CEIL_F32,
+    INTR_POW_F32,
+    INTR_MEMCPY,
+    INTR_MEMMOVE,
+    INTR_MEMSET,
+    INTR_MEMCMP
+} LlvmExtIntr;
+
+static bool llvm_is_std_crt_dll(const char *dll) {
+    if (!dll) return false;
+    return sb_stricmp(dll, "msvcrt.dll") == 0 ||
+           sb_stricmp(dll, "ucrtbase.dll") == 0 ||
+           strcmp(dll, "libm.so.6") == 0 ||
+           strcmp(dll, "libc.so.6") == 0 ||
+           strcmp(dll, "/usr/lib/libSystem.B.dylib") == 0;
+}
+
+static LlvmExtIntr llvm_match_extern_intrinsic(Node *fn_decl) {
+    if (!fn_decl || !fn_decl->is_extern || !llvm_is_std_crt_dll(fn_decl->dll_name)) {
+        return INTR_NONE;
+    }
+    const char *nm = fn_decl->name;
+    int n = fn_decl->list.len;
+    Type *rt = fn_decl->type;
+    if (n == 1 && rt == &ty_f64 && fn_decl->list.items[0]->type == &ty_f64) {
+        if (strcmp(nm, "sqrt") == 0)  return INTR_SQRT_F64;
+        if (strcmp(nm, "fabs") == 0)  return INTR_FABS_F64;
+        if (strcmp(nm, "floor") == 0) return INTR_FLOOR_F64;
+        if (strcmp(nm, "ceil") == 0)  return INTR_CEIL_F64;
+        if (strcmp(nm, "sin") == 0)   return INTR_SIN_F64;
+        if (strcmp(nm, "cos") == 0)   return INTR_COS_F64;
+        if (strcmp(nm, "exp") == 0)   return INTR_EXP_F64;
+        if (strcmp(nm, "log") == 0)   return INTR_LOG_F64;
+        if (strcmp(nm, "log10") == 0) return INTR_LOG10_F64;
+    }
+    if (n == 2 && rt == &ty_f64 &&
+        fn_decl->list.items[0]->type == &ty_f64 && fn_decl->list.items[1]->type == &ty_f64) {
+        if (strcmp(nm, "pow") == 0) return INTR_POW_F64;
+        if (strcmp(nm, "copysign") == 0 || strcmp(nm, "_copysign") == 0) return INTR_COPYSIGN_F64;
+    }
+    if (n == 1 && rt == &ty_f32 && fn_decl->list.items[0]->type == &ty_f32) {
+        if (strcmp(nm, "sqrtf") == 0)  return INTR_SQRT_F32;
+        if (strcmp(nm, "sinf") == 0)   return INTR_SIN_F32;
+        if (strcmp(nm, "cosf") == 0)   return INTR_COS_F32;
+        if (strcmp(nm, "floorf") == 0) return INTR_FLOOR_F32;
+        if (strcmp(nm, "ceilf") == 0)  return INTR_CEIL_F32;
+    }
+    if (n == 2 && rt == &ty_f32 &&
+        fn_decl->list.items[0]->type == &ty_f32 && fn_decl->list.items[1]->type == &ty_f32) {
+        if (strcmp(nm, "powf") == 0) return INTR_POW_F32;
+    }
+    if (n == 3) {
+        Type *p0 = fn_decl->list.items[0]->type;
+        Type *p1 = fn_decl->list.items[1]->type;
+        Type *p2 = fn_decl->list.items[2]->type;
+        if (rt->kind == TY_PTR && p0->kind == TY_PTR && p1->kind == TY_PTR &&
+            p2->kind == TY_INT && p2->size == 8) {
+            if (strcmp(nm, "memcpy") == 0)  return INTR_MEMCPY;
+            if (strcmp(nm, "memmove") == 0) return INTR_MEMMOVE;
+        }
+        if (rt->kind == TY_PTR && p0->kind == TY_PTR && p1->kind == TY_INT &&
+            p2->kind == TY_INT && p2->size == 8) {
+            if (strcmp(nm, "memset") == 0) return INTR_MEMSET;
+        }
+        if (rt->kind == TY_INT && rt->size == 4 && p0->kind == TY_PTR && p1->kind == TY_PTR &&
+            p2->kind == TY_INT && p2->size == 8) {
+            if (strcmp(nm, "memcmp") == 0) return INTR_MEMCMP;
+        }
+    }
+    return INTR_NONE;
+}
+
+static bool llvm_is_direct_win32_extern(Node *fn_decl, TargetOs target) {
+    return target == TARGET_WINDOWS_X64 && fn_decl && fn_decl->is_extern &&
+           fn_decl->dll_name && sb_stricmp(fn_decl->dll_name, "kernel32.dll") == 0;
+}
+
+static LlvmDirectExt *llvm_find_direct_ext(LlvmGen *g, const char *name) {
+    for (int i = 0; i < g->direct_exts.len; i++) {
+        if (strcmp(g->direct_exts.items[i].name, name) == 0) {
+            return &g->direct_exts.items[i];
+        }
+    }
+    return NULL;
+}
+
+static bool llvm_is_large_agg(Type *t) {
+    return t && (t->kind == TY_STRUCT || (t->kind == TY_ENUM && t->is_tagged)) && t->size > 16;
+}
+
+static bool llvm_is_noundef_scalar(Type *t) {
+    if (!t || t->kind == TY_VOID) return false;
+    return t->kind == TY_INT || t->kind == TY_FLOAT || t == &ty_bool ||
+           t->kind == TY_PTR || t->kind == TY_FN ||
+           (t->kind == TY_ENUM && !t->is_tagged);
+}
 
 // ---------------------------------------------------------------------------
 // Formatting & pool helpers
@@ -303,7 +426,7 @@ static const char *llvm_sym_ptr(LlvmGen *g, Symbol *s) {
     const char *name = llvm_fmt(g, "%%v%d", s->slot);
     if (!g->slot_emitted[s->slot]) {
         g->slot_emitted[s->slot] = true;
-        if (s->kind == SYM_PARAM && s->type->kind == TY_ARRAY) {
+        if (s->kind == SYM_PARAM && (s->type->kind == TY_ARRAY || llvm_is_large_agg(s->type))) {
             bprintf(&g->fn_entry, "  %s = alloca ptr, align 8\n", name);
         } else {
             bprintf(&g->fn_entry, "  %s = alloca %s, align %d\n",
@@ -328,6 +451,61 @@ static LlvmVal llvm_load_ty(LlvmGen *g, const char *ptr, const char *ty_str, int
     bprintf(&g->out, "  %s = load %s, ptr %s, align %d\n",
             tmp, ty_str, ptr, align > 0 ? align : 8);
     return (LlvmVal){ tmp, ty_str };
+}
+
+static LlvmVal llvm_load_type(LlvmGen *g, const char *ptr, Type *t) {
+    llvm_ensure_block(g);
+    const char *ty_str = llvm_type_str(g, t);
+    int align = llvm_type_align(t);
+    const char *tmp = llvm_tmp(g);
+    if (t == &ty_bool) {
+        bprintf(&g->out, "  %s = load i8, ptr %s, align 1, !range !0\n", tmp, ptr);
+    } else {
+        bprintf(&g->out, "  %s = load %s, ptr %s, align %d\n",
+                tmp, ty_str, ptr, align > 0 ? align : 8);
+    }
+    return (LlvmVal){ tmp, ty_str };
+}
+
+static LlvmVal llvm_coerce_abi_val(LlvmGen *g, LlvmVal v, const char *want_ty) {
+    if (strcmp(v.ty, want_ty) == 0) return v;
+    const char *tmp = llvm_tmp(g);
+    if (strcmp(v.ty, "i64") == 0 && strcmp(want_ty, "ptr") == 0) {
+        bprintf(&g->out, "  %s = inttoptr i64 %s to ptr\n", tmp, v.op);
+        return (LlvmVal){ tmp, "ptr" };
+    }
+    if (strcmp(v.ty, "ptr") == 0 && strcmp(want_ty, "i64") == 0) {
+        bprintf(&g->out, "  %s = ptrtoint ptr %s to i64\n", tmp, v.op);
+        return (LlvmVal){ tmp, "i64" };
+    }
+    return v;
+}
+
+static void llvm_ensure_intrinsic_decl(LlvmGen *g, LlvmExtIntr intr) {
+    uint32_t bit = 1u << (unsigned)intr;
+    if (g->used_intrinsics & bit) return;
+    g->used_intrinsics |= bit;
+    switch (intr) {
+    case INTR_SQRT_F64:     bprintf(&g->hdr, "declare double @llvm.sqrt.f64(double)\n"); break;
+    case INTR_FABS_F64:     bprintf(&g->hdr, "declare double @llvm.fabs.f64(double)\n"); break;
+    case INTR_FLOOR_F64:    bprintf(&g->hdr, "declare double @llvm.floor.f64(double)\n"); break;
+    case INTR_CEIL_F64:     bprintf(&g->hdr, "declare double @llvm.ceil.f64(double)\n"); break;
+    case INTR_SIN_F64:      bprintf(&g->hdr, "declare double @llvm.sin.f64(double)\n"); break;
+    case INTR_COS_F64:      bprintf(&g->hdr, "declare double @llvm.cos.f64(double)\n"); break;
+    case INTR_EXP_F64:      bprintf(&g->hdr, "declare double @llvm.exp.f64(double)\n"); break;
+    case INTR_LOG_F64:      bprintf(&g->hdr, "declare double @llvm.log.f64(double)\n"); break;
+    case INTR_LOG10_F64:    bprintf(&g->hdr, "declare double @llvm.log10.f64(double)\n"); break;
+    case INTR_POW_F64:      bprintf(&g->hdr, "declare double @llvm.pow.f64(double, double)\n"); break;
+    case INTR_COPYSIGN_F64: bprintf(&g->hdr, "declare double @llvm.copysign.f64(double, double)\n"); break;
+    case INTR_SQRT_F32:     bprintf(&g->hdr, "declare float @llvm.sqrt.f32(float)\n"); break;
+    case INTR_SIN_F32:      bprintf(&g->hdr, "declare float @llvm.sin.f32(float)\n"); break;
+    case INTR_COS_F32:      bprintf(&g->hdr, "declare float @llvm.cos.f32(float)\n"); break;
+    case INTR_FLOOR_F32:    bprintf(&g->hdr, "declare float @llvm.floor.f32(float)\n"); break;
+    case INTR_CEIL_F32:     bprintf(&g->hdr, "declare float @llvm.ceil.f32(float)\n"); break;
+    case INTR_POW_F32:      bprintf(&g->hdr, "declare float @llvm.pow.f32(float, float)\n"); break;
+    case INTR_MEMMOVE:      bprintf(&g->hdr, "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1 immarg)\n"); break;
+    default: break; // memcpy, memset, memcmp already declared in runtime preamble
+    }
 }
 
 static void llvm_store_val(LlvmGen *g, LlvmVal val, const char *ptr, int align) {
@@ -938,7 +1116,7 @@ static void emit_llvm_runtime_preamble(Buf *b, TargetOs target) {
         "ret_false:\n"
         "  ret i8 0\n"
         "}\n\n"
-        "define internal ptr @sb_chk_null(ptr %%p, ptr %%m, i32 %%l) #0 {\n"
+        "define internal nonnull noundef ptr @sb_chk_null(ptr noundef %%p, ptr noundef %%m, i32 noundef %%l) #0 {\n"
         "entry:\n"
         "  %%z = icmp eq ptr %%p, null\n"
         "  %%bad = call i1 @llvm.expect.i1(i1 %%z, i1 false)\n"
@@ -1056,7 +1234,7 @@ static const char *llvm_gen_lvalue(LlvmGen *g, Node *n) {
     llvm_ensure_block(g);
     switch (n->kind) {
     case N_IDENT:
-        if (n->sym->kind == SYM_PARAM && n->sym->type->kind == TY_ARRAY) {
+        if (n->sym->kind == SYM_PARAM && (n->sym->type->kind == TY_ARRAY || llvm_is_large_agg(n->sym->type))) {
             LlvmVal pv = llvm_load_ty(g, llvm_sym_ptr(g, n->sym), "ptr", 8);
             return pv.op;
         }
@@ -1357,7 +1535,7 @@ static LlvmVal llvm_gen_expr(LlvmGen *g, Node *n) {
             bprintf(&g->out, "  %s = extractvalue %%sb.slice %s, 0\n", p, sv.op);
             return (LlvmVal){ p, "ptr" };
         }
-        return llvm_load_ty(g, llvm_gen_lvalue(g, n), llvm_type_str(g, n->type), llvm_type_align(n->type));
+        return llvm_load_type(g, llvm_gen_lvalue(g, n), n->type);
 
     case N_ADDR:
         return (LlvmVal){ llvm_gen_lvalue(g, n->lhs), "ptr" };
@@ -1369,7 +1547,7 @@ static LlvmVal llvm_gen_expr(LlvmGen *g, Node *n) {
         if (n->implicit_slice) {
             return llvm_make_slice(g, addr, llvm_fmt(g, "%d", n->type->array_len));
         }
-        return llvm_load_ty(g, addr, llvm_type_str(g, n->type), llvm_type_align(n->type));
+        return llvm_load_type(g, addr, n->type);
     }
 
     case N_STRUCT_LIT: {
@@ -1420,7 +1598,8 @@ static LlvmVal llvm_gen_expr(LlvmGen *g, Node *n) {
         llvm_emit_label(g, l_err);
         const char *rty = llvm_type_str(g, g->cur_ret_type);
         int ral = llvm_type_align(g->cur_ret_type);
-        const char *eret = llvm_alloca_ty(g, rty, ral);
+        bool ret_sret = llvm_is_large_agg(g->cur_ret_type);
+        const char *eret = ret_sret ? "%sb_sret" : llvm_alloca_ty(g, rty, ral);
         bprintf(&g->out, "  call void @llvm.memset.p0.i64(ptr %s, i8 0, i64 %d, i1 false)\n",
                 eret, g->cur_ret_type->size);
         llvm_store_val(g, (LlvmVal){ llvm_fmt(g, "%d", n->field_offset), "i32" }, eret, ral);
@@ -1435,14 +1614,18 @@ static LlvmVal llvm_gen_expr(LlvmGen *g, Node *n) {
             llvm_emit_defers_from(g, 0);
         }
         if (!g->block_terminated) {
-            LlvmVal rv = llvm_load_ty(g, eret, rty, ral);
-            bprintf(&g->out, "  ret %s %s\n", rv.ty, rv.op);
+            if (ret_sret) {
+                bprintf(&g->out, "  ret void\n");
+            } else {
+                LlvmVal rv = llvm_load_ty(g, eret, rty, ral);
+                bprintf(&g->out, "  ret %s %s\n", rv.ty, rv.op);
+            }
             g->block_terminated = true;
         }
 
         llvm_emit_label(g, l_ok);
         const char *ok_p = llvm_gep_bytes(g, try_ptr, et->payload_offset);
-        return llvm_load_ty(g, ok_p, llvm_type_str(g, n->type), llvm_type_align(n->type));
+        return llvm_load_type(g, ok_p, n->type);
     }
 
     case N_SLICE: {
@@ -1759,25 +1942,144 @@ static LlvmVal llvm_gen_expr(LlvmGen *g, Node *n) {
 
         const char *callee_op = NULL;
         bool is_indirect = (!n->sym && n->lhs);
+        bool is_extern = (!is_indirect && n->sym && n->sym->is_extern);
+
+        // Phase 40: Lower hot CRT/libm math & memory externs directly to LLVM intrinsics/libcalls.
+        if (is_extern) {
+            LlvmExtIntr intr = llvm_match_extern_intrinsic(n->sym->decl);
+            if (intr != INTR_NONE) {
+                llvm_ensure_intrinsic_decl(g, intr);
+                if (intr == INTR_MEMCPY || intr == INTR_MEMMOVE) {
+                    LlvmVal dst = llvm_gen_expr(g, n->list.items[0]);
+                    LlvmVal src = llvm_gen_expr(g, n->list.items[1]);
+                    LlvmVal cnt = llvm_gen_expr(g, n->list.items[2]);
+                    bprintf(&g->out, "  call void @llvm.%s.p0.p0.i64(ptr %s, ptr %s, i64 %s, i1 false)\n",
+                            intr == INTR_MEMCPY ? "memcpy" : "memmove", dst.op, src.op, cnt.op);
+                    return dst;
+                }
+                if (intr == INTR_MEMSET) {
+                    LlvmVal dst = llvm_gen_expr(g, n->list.items[0]);
+                    LlvmVal val = llvm_gen_expr(g, n->list.items[1]);
+                    LlvmVal cnt = llvm_gen_expr(g, n->list.items[2]);
+                    LlvmVal v8  = llvm_resize_int(g, val, n->list.items[1]->type->size * 8, 8, false);
+                    bprintf(&g->out, "  call void @llvm.memset.p0.i64(ptr %s, i8 %s, i64 %s, i1 false)\n",
+                            dst.op, v8.op, cnt.op);
+                    return dst;
+                }
+                if (intr == INTR_MEMCMP) {
+                    LlvmVal a   = llvm_gen_expr(g, n->list.items[0]);
+                    LlvmVal b   = llvm_gen_expr(g, n->list.items[1]);
+                    LlvmVal cnt = llvm_gen_expr(g, n->list.items[2]);
+                    const char *tmp = llvm_tmp(g);
+                    bprintf(&g->out, "  %s = call i32 @memcmp(ptr %s, ptr %s, i64 %s)\n",
+                            tmp, a.op, b.op, cnt.op);
+                    return (LlvmVal){ tmp, "i32" };
+                }
+                const char *iname = NULL;
+                switch (intr) {
+                case INTR_SQRT_F64:     iname = "@llvm.sqrt.f64"; break;
+                case INTR_FABS_F64:     iname = "@llvm.fabs.f64"; break;
+                case INTR_FLOOR_F64:    iname = "@llvm.floor.f64"; break;
+                case INTR_CEIL_F64:     iname = "@llvm.ceil.f64"; break;
+                case INTR_SIN_F64:      iname = "@llvm.sin.f64"; break;
+                case INTR_COS_F64:      iname = "@llvm.cos.f64"; break;
+                case INTR_EXP_F64:      iname = "@llvm.exp.f64"; break;
+                case INTR_LOG_F64:      iname = "@llvm.log.f64"; break;
+                case INTR_LOG10_F64:    iname = "@llvm.log10.f64"; break;
+                case INTR_POW_F64:      iname = "@llvm.pow.f64"; break;
+                case INTR_COPYSIGN_F64: iname = "@llvm.copysign.f64"; break;
+                case INTR_SQRT_F32:     iname = "@llvm.sqrt.f32"; break;
+                case INTR_SIN_F32:      iname = "@llvm.sin.f32"; break;
+                case INTR_COS_F32:      iname = "@llvm.cos.f32"; break;
+                case INTR_FLOOR_F32:    iname = "@llvm.floor.f32"; break;
+                case INTR_CEIL_F32:     iname = "@llvm.ceil.f32"; break;
+                case INTR_POW_F32:      iname = "@llvm.pow.f32"; break;
+                default: break;
+                }
+                const char *rty_i = llvm_type_str(g, n->type);
+                if (n->list.len == 1) {
+                    LlvmVal a0 = llvm_gen_expr(g, n->list.items[0]);
+                    const char *tmp = llvm_tmp(g);
+                    bprintf(&g->out, "  %s = call %s %s(%s %s)\n", tmp, rty_i, iname, a0.ty, a0.op);
+                    return (LlvmVal){ tmp, rty_i };
+                } else {
+                    LlvmVal a0 = llvm_gen_expr(g, n->list.items[0]);
+                    LlvmVal a1 = llvm_gen_expr(g, n->list.items[1]);
+                    const char *tmp = llvm_tmp(g);
+                    bprintf(&g->out, "  %s = call %s %s(%s %s, %s %s)\n",
+                            tmp, rty_i, iname, a0.ty, a0.op, a1.ty, a1.op);
+                    return (LlvmVal){ tmp, rty_i };
+                }
+            }
+        }
+
         if (is_indirect) {
             LlvmVal fp = llvm_gen_expr(g, n->lhs);
             callee_op = llvm_chk_null(g, fp, n->pos, "null function pointer call").op;
-        } else if (n->sym->is_extern) {
+        } else if (is_extern) {
+            LlvmDirectExt *de = llvm_is_direct_win32_extern(n->sym->decl, g->target)
+                                    ? llvm_find_direct_ext(g, n->sym->name)
+                                    : NULL;
+            if (de && de->nargs == n->list.len) {
+                int nargs_d = n->list.len;
+                LlvmVal *dargs = nargs_d ? xmalloc((size_t)nargs_d * sizeof(LlvmVal)) : NULL;
+                for (int i = 0; i < nargs_d; i++) {
+                    Node *arg = n->list.items[i];
+                    Type *pt = n->sym->decl->list.items[i]->type;
+                    LlvmVal av;
+                    if (pt->kind == TY_PTR && arg->type == &ty_str) {
+                        LlvmVal sv = llvm_gen_expr(g, arg);
+                        const char *p = llvm_tmp(g);
+                        bprintf(&g->out, "  %s = extractvalue %%sb.slice %s, 0\n", p, sv.op);
+                        av = (LlvmVal){ p, "ptr" };
+                    } else {
+                        av = llvm_gen_expr(g, arg);
+                    }
+                    dargs[i] = llvm_coerce_abi_val(g, av, de->param_tys[i]);
+                }
+                const char *rty_want = llvm_type_str(g, n->type);
+                const char *res_tmp_d = NULL;
+                if (strcmp(de->ret_ty, "void") == 0) {
+                    bprintf(&g->out, "  call void @%s(", de->name);
+                } else {
+                    res_tmp_d = llvm_tmp(g);
+                    bprintf(&g->out, "  %s = call %s @%s(", res_tmp_d, de->ret_ty, de->name);
+                }
+                for (int i = 0; i < nargs_d; i++) {
+                    if (i > 0) bprintf(&g->out, ", ");
+                    bprintf(&g->out, "%s %s", dargs[i].ty, dargs[i].op);
+                }
+                bprintf(&g->out, ")\n");
+                free(dargs);
+                if (strcmp(de->ret_ty, "void") == 0 || n->type == &ty_void) {
+                    return (LlvmVal){ NULL, "void" };
+                }
+                return llvm_coerce_abi_val(g, (LlvmVal){ res_tmp_d, de->ret_ty }, rty_want);
+            }
             const char *ep = llvm_mangled(g, "@sb_ext_", n->sym->name);
             callee_op = llvm_load_ty(g, ep, "ptr", 8).op;
         } else {
             callee_op = llvm_mangled(g, "@sb_fn_", n->sym->name);
         }
 
+        bool has_sret = (!is_extern && llvm_is_large_agg(n->type));
         int nargs = n->list.len;
         LlvmVal *args = nargs ? xmalloc((size_t)nargs * sizeof(LlvmVal)) : NULL;
+        int *arg_large_al = nargs ? xmalloc((size_t)nargs * sizeof(int)) : NULL;
         for (int i = 0; i < nargs; i++) {
+            arg_large_al[i] = 0;
             Node *arg = n->list.items[i];
             Type *pt = is_indirect ? n->lhs->type->params.items[i] : n->sym->decl->list.items[i]->type;
             if (pt->kind == TY_SLICE && arg->type->kind == TY_ARRAY) {
                 args[i] = llvm_gen_collection_slice(g, arg);
             } else if (pt->kind == TY_ARRAY) {
                 args[i] = (LlvmVal){ llvm_gen_addr(g, arg), "ptr" };
+            } else if (!is_extern && llvm_is_large_agg(pt)) {
+                int al = llvm_type_align(pt);
+                const char *slot = llvm_alloca_ty(g, llvm_type_str(g, pt), al);
+                llvm_gen_init_at_ptr(g, slot, arg, pt);
+                args[i] = (LlvmVal){ slot, "ptr" };
+                arg_large_al[i] = al;
             } else if (pt->kind == TY_PTR && arg->type == &ty_str) {
                 LlvmVal sv = llvm_gen_expr(g, arg);
                 const char *p = llvm_tmp(g);
@@ -1790,18 +2092,33 @@ static LlvmVal llvm_gen_expr(LlvmGen *g, Node *n) {
 
         const char *rty = llvm_type_str(g, n->type);
         const char *res_tmp = NULL;
-        if (n->type == &ty_void) {
+        const char *sret_slot = NULL;
+        int sret_al = 0;
+        if (has_sret) {
+            sret_al = llvm_type_align(n->type);
+            sret_slot = llvm_alloca_ty(g, rty, sret_al);
+            bprintf(&g->out, "  call void %s(ptr noalias sret(%s) align %d %s",
+                    callee_op, rty, sret_al, sret_slot);
+        } else if (n->type == &ty_void) {
             bprintf(&g->out, "  call void %s(", callee_op);
         } else {
             res_tmp = llvm_tmp(g);
             bprintf(&g->out, "  %s = call %s %s(", res_tmp, rty, callee_op);
         }
         for (int i = 0; i < nargs; i++) {
-            if (i > 0) bprintf(&g->out, ", ");
-            bprintf(&g->out, "%s %s", args[i].ty, args[i].op);
+            if (has_sret || i > 0) bprintf(&g->out, ", ");
+            if (arg_large_al[i] > 0) {
+                bprintf(&g->out, "ptr noalias noundef align %d %s", arg_large_al[i], args[i].op);
+            } else {
+                bprintf(&g->out, "%s %s", args[i].ty, args[i].op);
+            }
         }
         bprintf(&g->out, ")\n");
         free(args);
+        free(arg_large_al);
+        if (has_sret) {
+            return llvm_load_ty(g, sret_slot, rty, sret_al);
+        }
         return (LlvmVal){ res_tmp, rty };
     }
 
@@ -1891,15 +2208,26 @@ static void llvm_gen_stmt(LlvmGen *g, Node *n) {
 
     case N_RETURN:
         if (n->lhs) {
-            LlvmVal rv = (g->cur_ret_type->kind == TY_SLICE && n->lhs->type->kind == TY_ARRAY)
-                             ? llvm_gen_collection_slice(g, n->lhs)
-                             : llvm_gen_expr(g, n->lhs);
-            if (g->defers.len > 0) {
-                llvm_emit_defers_from(g, 0);
-            }
-            if (!g->block_terminated) {
-                bprintf(&g->out, "  ret %s %s\n", rv.ty, rv.op);
-                g->block_terminated = true;
+            if (llvm_is_large_agg(g->cur_ret_type)) {
+                llvm_gen_init_at_ptr(g, "%sb_sret", n->lhs, g->cur_ret_type);
+                if (g->defers.len > 0) {
+                    llvm_emit_defers_from(g, 0);
+                }
+                if (!g->block_terminated) {
+                    bprintf(&g->out, "  ret void\n");
+                    g->block_terminated = true;
+                }
+            } else {
+                LlvmVal rv = (g->cur_ret_type->kind == TY_SLICE && n->lhs->type->kind == TY_ARRAY)
+                                 ? llvm_gen_collection_slice(g, n->lhs)
+                                 : llvm_gen_expr(g, n->lhs);
+                if (g->defers.len > 0) {
+                    llvm_emit_defers_from(g, 0);
+                }
+                if (!g->block_terminated) {
+                    bprintf(&g->out, "  ret %s %s\n", rv.ty, rv.op);
+                    g->block_terminated = true;
+                }
             }
         } else {
             if (g->defers.len > 0) {
@@ -1975,43 +2303,81 @@ static void llvm_gen_stmt(LlvmGen *g, Node *n) {
         int l_end = ++g->lbl_id;
         bool any_fallthrough = false;
 
-        for (int i = 0; i < n_arms; i++) {
-            Node *arm = n->list.items[i];
-            int l_next_arm = (i + 1 < n_arms) ? ++g->lbl_id : (n->els ? l_els : l_end);
-            if (!n->els && i + 1 == n_arms) any_fallthrough = true;
-            for (int j = 0; j < arm->list.len; j++) {
-                Node *pat = arm->list.items[j];
-                const char *cond_op = NULL;
-                if (st == &ty_str) {
-                    LlvmVal pv = llvm_gen_expr(g, pat);
-                    const char *eq = llvm_tmp(g);
-                    bprintf(&g->out, "  %s = call i8 @sb_str_eq(%%sb.slice %s, %%sb.slice %s)\n",
-                            eq, mv.op, pv.op);
-                    cond_op = llvm_to_i1(g, (LlvmVal){ eq, "i8" }).op;
-                } else if (is_tagged_enum) {
-                    cond_op = llvm_tmp(g);
-                    bprintf(&g->out, "  %s = icmp eq i32 %s, %d\n",
-                            cond_op, tag_v.op, (int32_t)pat->cval);
-                } else {
-                    LlvmVal pv = llvm_gen_expr(g, pat);
-                    cond_op = llvm_tmp(g);
-                    bprintf(&g->out, "  %s = icmp eq %s %s, %s\n",
-                            cond_op, mv.ty, mv.op, pv.op);
-                }
-                if (j + 1 < arm->list.len) {
-                    int l_next_pat = ++g->lbl_id;
-                    bprintf(&g->out, "  br i1 %s, label %%L_%d, label %%L_%d\n",
-                            cond_op, arm_lbls[i], l_next_pat);
-                    g->block_terminated = true;
-                    llvm_emit_label(g, l_next_pat);
-                } else {
-                    bprintf(&g->out, "  br i1 %s, label %%L_%d, label %%L_%d\n",
-                            cond_op, arm_lbls[i], l_next_arm);
-                    g->block_terminated = true;
+        // Phase 40: Emit native LLVM `switch` for integer/enum/bool/tagged-enum matches
+        // so LLVM can lower to O(1) jump tables or balanced trees instead of linear branch chains.
+        bool can_switch = (st != &ty_str && n_arms > 0);
+        if (can_switch) {
+            for (int i = 0; i < n_arms && can_switch; i++) {
+                Node *arm = n->list.items[i];
+                for (int j = 0; j < arm->list.len; j++) {
+                    if (!is_tagged_enum && !arm->list.items[j]->is_const) {
+                        can_switch = false;
+                        break;
+                    }
                 }
             }
-            if (i + 1 < n_arms) {
-                llvm_emit_label(g, l_next_arm);
+        }
+
+        if (can_switch) {
+            LlvmVal sw_v = is_tagged_enum ? tag_v : mv;
+            Type *sw_t   = is_tagged_enum ? &ty_i32 : st;
+            int l_def    = n->els ? l_els : ++g->lbl_id;
+            bprintf(&g->out, "  switch %s %s, label %%L_%d [\n", sw_v.ty, sw_v.op, l_def);
+            for (int i = 0; i < n_arms; i++) {
+                Node *arm = n->list.items[i];
+                for (int j = 0; j < arm->list.len; j++) {
+                    Node *pat = arm->list.items[j];
+                    const char *cstr = is_tagged_enum
+                        ? llvm_fmt(g, "%d", (int32_t)pat->cval)
+                        : llvm_int_const(g, pat->cval, sw_t);
+                    bprintf(&g->out, "    %s %s, label %%L_%d\n", sw_v.ty, cstr, arm_lbls[i]);
+                }
+            }
+            bprintf(&g->out, "  ]\n");
+            g->block_terminated = true;
+            if (!n->els) {
+                bprintf(&g->out, "L_%d:\n  unreachable\n", l_def);
+                g->block_terminated = true;
+            }
+        } else {
+            for (int i = 0; i < n_arms; i++) {
+                Node *arm = n->list.items[i];
+                int l_next_arm = (i + 1 < n_arms) ? ++g->lbl_id : (n->els ? l_els : l_end);
+                if (!n->els && i + 1 == n_arms) any_fallthrough = true;
+                for (int j = 0; j < arm->list.len; j++) {
+                    Node *pat = arm->list.items[j];
+                    const char *cond_op = NULL;
+                    if (st == &ty_str) {
+                        LlvmVal pv = llvm_gen_expr(g, pat);
+                        const char *eq = llvm_tmp(g);
+                        bprintf(&g->out, "  %s = call i8 @sb_str_eq(%%sb.slice %s, %%sb.slice %s)\n",
+                                eq, mv.op, pv.op);
+                        cond_op = llvm_to_i1(g, (LlvmVal){ eq, "i8" }).op;
+                    } else if (is_tagged_enum) {
+                        cond_op = llvm_tmp(g);
+                        bprintf(&g->out, "  %s = icmp eq i32 %s, %d\n",
+                                cond_op, tag_v.op, (int32_t)pat->cval);
+                    } else {
+                        LlvmVal pv = llvm_gen_expr(g, pat);
+                        cond_op = llvm_tmp(g);
+                        bprintf(&g->out, "  %s = icmp eq %s %s, %s\n",
+                                cond_op, mv.ty, mv.op, pv.op);
+                    }
+                    if (j + 1 < arm->list.len) {
+                        int l_next_pat = ++g->lbl_id;
+                        bprintf(&g->out, "  br i1 %s, label %%L_%d, label %%L_%d\n",
+                                cond_op, arm_lbls[i], l_next_pat);
+                        g->block_terminated = true;
+                        llvm_emit_label(g, l_next_pat);
+                    } else {
+                        bprintf(&g->out, "  br i1 %s, label %%L_%d, label %%L_%d\n",
+                                cond_op, arm_lbls[i], l_next_arm);
+                        g->block_terminated = true;
+                    }
+                }
+                if (i + 1 < n_arms) {
+                    llvm_emit_label(g, l_next_arm);
+                }
             }
         }
 
@@ -2113,7 +2479,8 @@ static void llvm_gen_stmt(LlvmGen *g, Node *n) {
             llvm_emit_label(g, n->label_continue);
             LlvmVal cur2 = llvm_load_ty(g, iv_ptr, ty_s, al);
             const char *nxt = llvm_tmp(g);
-            bprintf(&g->out, "  %s = add %s %s, 1\n", nxt, ty_s, cur2.op);
+            bprintf(&g->out, "  %s = add %s %s %s, 1\n",
+                    nxt, t->is_signed ? "nsw" : "nuw", ty_s, cur2.op);
             llvm_store_val(g, (LlvmVal){ nxt, ty_s }, iv_ptr, al);
             llvm_emit_br(g, l_hdr);
             bprintf(&g->out, "L_%d:\n", n->label_break);
@@ -2182,7 +2549,7 @@ static void llvm_gen_stmt(LlvmGen *g, Node *n) {
         llvm_emit_label(g, n->label_continue);
         LlvmVal rem_cur = llvm_load_ty(g, rem_ptr, "i64", 8);
         const char *rem_nxt = llvm_tmp(g);
-        bprintf(&g->out, "  %s = sub i64 %s, 1\n", rem_nxt, rem_cur.op);
+        bprintf(&g->out, "  %s = sub nuw nsw i64 %s, 1\n", rem_nxt, rem_cur.op);
         llvm_store_val(g, (LlvmVal){ rem_nxt, "i64" }, rem_ptr, 8);
         const char *done = llvm_tmp(g);
         bprintf(&g->out, "  %s = icmp eq i64 %s, 0\n", done, rem_nxt);
@@ -2236,7 +2603,7 @@ static void llvm_gen_stmt(LlvmGen *g, Node *n) {
             bprintf(&g->out, "  call void @llvm.memcpy.p0.p0.i64(ptr %s, ptr %s, i64 %d, i1 false)\n",
                     val_ptr, ep, elem_t->size);
         } else {
-            LlvmVal ev = llvm_load_ty(g, ep, elem_ty, eal);
+            LlvmVal ev = llvm_load_type(g, ep, elem_t);
             llvm_store_val(g, ev, val_ptr, eal);
         }
         llvm_gen_block(g, n->body);
@@ -2244,7 +2611,7 @@ static void llvm_gen_stmt(LlvmGen *g, Node *n) {
         llvm_emit_label(g, n->label_continue);
         LlvmVal ci2 = llvm_load_ty(g, idx_ptr, "i64", 8);
         const char *nxt_i = llvm_tmp(g);
-        bprintf(&g->out, "  %s = add i64 %s, 1\n", nxt_i, ci2.op);
+        bprintf(&g->out, "  %s = add nuw nsw i64 %s, 1\n", nxt_i, ci2.op);
         llvm_store_val(g, (LlvmVal){ nxt_i, "i64" }, idx_ptr, 8);
         llvm_emit_br(g, l_hdr);
 
@@ -2340,11 +2707,49 @@ static void generate_llvm_ir_unit(Program *prog, NodeVec all_decls, bool release
     }
     bprintf(&g.hdr, "\n");
 
-    // 2. Extern DLL function pointer globals (resolved at startup in @main).
+    // 2. Extern DLL declarations:
+    //    - Hot CRT/libm math & memory functions lower to direct LLVM intrinsics.
+    //    - On Windows x64, `kernel32.dll` symbols link directly through the PE IAT (`declare`).
+    //    - Other DLLs / POSIX shared libraries resolve at startup in `@main`.
+    if (target == TARGET_WINDOWS_X64) {
+        static const char *p_getstd[1]  = { "i32" };
+        static const char *p_writef[5]  = { "ptr", "ptr", "i32", "ptr", "ptr" };
+        static const char *p_exitp[1]   = { "i32" };
+        static const char *p_loadlib[1] = { "ptr" };
+        static const char *p_getproc[2] = { "ptr", "ptr" };
+        LlvmDirectExt pre[5] = {
+            { "GetStdHandle",   "ptr",  1, p_getstd  },
+            { "WriteFile",      "i32",  5, p_writef  },
+            { "ExitProcess",    "void", 1, p_exitp   },
+            { "LoadLibraryA",   "ptr",  1, p_loadlib },
+            { "GetProcAddress", "ptr",  2, p_getproc }
+        };
+        for (int k = 0; k < 5; k++) vec_push(g.direct_exts, pre[k]);
+    }
+    VEC(const char **) direct_param_allocs = {0};
     VEC(Node *) extern_fns = {0};
     for (int i = 0; i < all_decls.len; i++) {
         Node *d = all_decls.items[i];
         if (d->kind == N_FN && d->is_extern) {
+            if (llvm_match_extern_intrinsic(d) != INTR_NONE) continue;
+            if (llvm_is_direct_win32_extern(d, target)) {
+                if (!llvm_find_direct_ext(&g, d->name)) {
+                    const char *rty = llvm_type_str(&g, d->type);
+                    int np = d->list.len;
+                    const char **ptys = np ? xmalloc((size_t)np * sizeof(const char *)) : NULL;
+                    if (ptys) vec_push(direct_param_allocs, ptys);
+                    bprintf(&g.hdr, "declare %s @%s(", rty, d->name);
+                    for (int j = 0; j < np; j++) {
+                        if (j > 0) bprintf(&g.hdr, ", ");
+                        ptys[j] = llvm_type_str(&g, d->list.items[j]->type);
+                        bprintf(&g.hdr, "%s", ptys[j]);
+                    }
+                    bprintf(&g.hdr, ")\n");
+                    LlvmDirectExt de = { d->name, rty, np, ptys };
+                    vec_push(g.direct_exts, de);
+                }
+                continue;
+            }
             bool dup = false;
             for (int k = 0; k < extern_fns.len; k++) {
                 if (extern_fns.items[k]->sym == d->sym) { dup = true; break; }
@@ -2367,7 +2772,7 @@ static void generate_llvm_ir_unit(Program *prog, NodeVec all_decls, bool release
     }
     bprintf(&g.hdr, "\n");
 
-    // 4. User function definitions.
+    // 4. User function definitions (with sret/noalias for >16B aggregates and noundef for scalars).
     for (int i = 0; i < prog->fns.len; i++) {
         Node *fn = prog->fns.items[i];
         g.cur_ret_type = fn->type;
@@ -2384,16 +2789,39 @@ static void generate_llvm_ir_unit(Program *prog, NodeVec all_decls, bool release
         }
         memset(g.slot_emitted, 0, (size_t)need_slots * sizeof(bool));
 
-        bprintf(&g.mod_fns, "define internal %s %s(",
-                llvm_type_str(&g, fn->type), llvm_mangled(&g, "@sb_fn_", fn->name));
+        bool has_sret = llvm_is_large_agg(fn->type);
+        const char *fn_mangled = llvm_mangled(&g, "@sb_fn_", fn->name);
+        if (has_sret) {
+            bprintf(&g.mod_fns, "define internal void %s(ptr noalias sret(%s) align %d %%sb_sret",
+                    fn_mangled, llvm_type_str(&g, fn->type), llvm_type_align(fn->type));
+        } else if (llvm_is_noundef_scalar(fn->type)) {
+            bprintf(&g.mod_fns, "define internal noundef %s %s(",
+                    llvm_type_str(&g, fn->type), fn_mangled);
+        } else {
+            bprintf(&g.mod_fns, "define internal %s %s(",
+                    llvm_type_str(&g, fn->type), fn_mangled);
+        }
         for (int j = 0; j < fn->list.len; j++) {
-            if (j > 0) bprintf(&g.mod_fns, ", ");
+            if (has_sret || j > 0) bprintf(&g.mod_fns, ", ");
             Node *p = fn->list.items[j];
-            const char *pty = (p->type->kind == TY_ARRAY) ? "ptr" : llvm_type_str(&g, p->type);
-            bprintf(&g.mod_fns, "%s %%p%d", pty, j);
             const char *sp = llvm_sym_ptr(&g, p->sym);
-            int pal = (p->type->kind == TY_ARRAY) ? 8 : llvm_type_align(p->type);
-            bprintf(&g.out, "  store %s %%p%d, ptr %s, align %d\n", pty, j, sp, pal);
+            if (p->type->kind == TY_ARRAY) {
+                bprintf(&g.mod_fns, "ptr noundef %%p%d", j);
+                bprintf(&g.out, "  store ptr %%p%d, ptr %s, align 8\n", j, sp);
+            } else if (llvm_is_large_agg(p->type)) {
+                bprintf(&g.mod_fns, "ptr noalias noundef align %d %%p%d",
+                        llvm_type_align(p->type), j);
+                bprintf(&g.out, "  store ptr %%p%d, ptr %s, align 8\n", j, sp);
+            } else {
+                const char *pty = llvm_type_str(&g, p->type);
+                if (llvm_is_noundef_scalar(p->type)) {
+                    bprintf(&g.mod_fns, "%s noundef %%p%d", pty, j);
+                } else {
+                    bprintf(&g.mod_fns, "%s %%p%d", pty, j);
+                }
+                bprintf(&g.out, "  store %s %%p%d, ptr %s, align %d\n",
+                        pty, j, sp, llvm_type_align(p->type));
+            }
         }
         bprintf(&g.mod_fns, ") #2 {\nentry:\n");
 
@@ -2408,7 +2836,7 @@ static void generate_llvm_ir_unit(Program *prog, NodeVec all_decls, bool release
         bprintf(&g.mod_fns, "}\n\n");
     }
 
-    // 5. Program entry point `@main`: init runtime, resolve extern libraries, call `@sb_fn_main`.
+    // 5. Program entry point `@main`: init runtime, resolve unique extern libraries once, call `@sb_fn_main`.
     bprintf(&g.mod_fns,
         "define i32 @main() #2 {\n"
         "entry:\n");
@@ -2417,32 +2845,46 @@ static void generate_llvm_ir_unit(Program *prog, NodeVec all_decls, bool release
             "  %%hstd = call ptr @GetStdHandle(i32 -11)\n"
             "  store ptr %%hstd, ptr @sb_stdout_handle, align 8\n");
     }
+    VEC(const char *) unique_dlls = {0};
     for (int i = 0; i < extern_fns.len; i++) {
         Node *d = extern_fns.items[i];
-        const char *dll_sym = llvm_intern_str(&g, d->dll_name, (int)strlen(d->dll_name));
+        int dll_idx = -1;
+        for (int k = 0; k < unique_dlls.len; k++) {
+            if (strcmp(unique_dlls.items[k], d->dll_name) == 0) { dll_idx = k; break; }
+        }
+        if (dll_idx < 0) {
+            dll_idx = unique_dlls.len;
+            vec_push(unique_dlls, d->dll_name);
+            const char *dll_sym = llvm_intern_str(&g, d->dll_name, (int)strlen(d->dll_name));
+            if (target_is_posix(target)) {
+                bprintf(&g.mod_fns, "  %%hdll_%d = call ptr @dlopen(ptr %s, i32 1)\n", dll_idx, dll_sym);
+            } else {
+                bprintf(&g.mod_fns, "  %%hdll_%d = call ptr @LoadLibraryA(ptr %s)\n", dll_idx, dll_sym);
+            }
+        }
         const char *fn_sym  = llvm_intern_str(&g, d->name, (int)strlen(d->name));
         const char *ext_ptr = llvm_mangled(&g, "@sb_ext_", d->name);
         if (target_is_posix(target)) {
             bprintf(&g.mod_fns,
-                "  %%hdll_%d = call ptr @dlopen(ptr %s, i32 1)\n"
                 "  %%fp_%d = call ptr @dlsym(ptr %%hdll_%d, ptr %s)\n"
                 "  store ptr %%fp_%d, ptr %s, align 8\n",
-                i, dll_sym, i, i, fn_sym, i, ext_ptr);
+                i, dll_idx, fn_sym, i, ext_ptr);
         } else {
             bprintf(&g.mod_fns,
-                "  %%hdll_%d = call ptr @LoadLibraryA(ptr %s)\n"
                 "  %%fp_%d = call ptr @GetProcAddress(ptr %%hdll_%d, ptr %s)\n"
                 "  store ptr %%fp_%d, ptr %s, align 8\n",
-                i, dll_sym, i, i, fn_sym, i, ext_ptr);
+                i, dll_idx, fn_sym, i, ext_ptr);
         }
     }
+    free(unique_dlls.items);
     bprintf(&g.mod_fns,
         "  call void @sb_fn_main()\n"
         "  ret i32 0\n"
         "}\n\n"
         "attributes #0 = { alwaysinline nounwind }\n"
         "attributes #1 = { noreturn cold noinline nounwind }\n"
-        "attributes #2 = { nounwind }\n");
+        "attributes #2 = { nounwind }\n"
+        "!0 = !{i8 0, i8 2}\n");
 
     buf_bytes(final_out, g.hdr.data, g.hdr.len);
     buf_bytes(final_out, g.mod_fns.data, g.mod_fns.len);
@@ -2454,6 +2896,9 @@ static void generate_llvm_ir_unit(Program *prog, NodeVec all_decls, bool release
     free(g.slot_emitted);
     free(g.defers.items);
     free(g.str_lits.items);
+    free(g.direct_exts.items);
+    for (int i = 0; i < direct_param_allocs.len; i++) free(direct_param_allocs.items[i]);
+    free(direct_param_allocs.items);
     for (int i = 0; i < g.pool.len; i++) free(g.pool.items[i]);
     free(g.pool.items);
     free(extern_fns.items);
@@ -2491,7 +2936,19 @@ static const char *find_llvm_clang(void) {
     return "clang";
 }
 
-bool compile_opt_backend(Program *prog, NodeVec all_decls, const char *exe_path, bool release, TargetOs target) {
+static bool valid_cpu_name(const char *s) {
+    if (!s || !s[0] || strlen(s) > 64) return false;
+    for (const char *p = s; *p; p++) {
+        char c = *p;
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '+';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+bool compile_opt_backend(Program *prog, NodeVec all_decls, const char *exe_path,
+                         bool release, TargetOs target, const char *cpu) {
     Buf ll_src = {0};
     generate_llvm_ir_unit(prog, all_decls, release, target, &ll_src);
 
@@ -2507,11 +2964,24 @@ bool compile_opt_backend(Program *prog, NodeVec all_decls, const char *exe_path,
     free(ll_src.data);
 
     const char *clang = find_llvm_clang();
-#ifdef __APPLE__
-    const char *opt_flags = release ? "-O3" : "-O1";
-#else
-    const char *opt_flags = release ? "-O3 -march=native" : "-O1";
-#endif
+    char opt_flags[128];
+    if (!release) {
+        snprintf(opt_flags, sizeof(opt_flags), "-O1");
+    } else if (cpu && (sb_stricmp(cpu, "generic") == 0 || sb_stricmp(cpu, "portable") == 0)) {
+        snprintf(opt_flags, sizeof(opt_flags), "-O3");
+    } else {
+        const char *chosen = (cpu && cpu[0]) ? cpu : "native";
+        if (!valid_cpu_name(chosen)) {
+            remove(tmp_ll);
+            die("invalid --cpu name '%s'", chosen);
+        }
+        if (target == TARGET_MACOS_ARM64) {
+            snprintf(opt_flags, sizeof(opt_flags), "-O3 -mcpu=%s", chosen);
+        } else {
+            snprintf(opt_flags, sizeof(opt_flags), "-O3 -march=%s", chosen);
+        }
+    }
+
     char cmd[4096];
 #ifdef _WIN32
     // In cmd.exe, wrap the entire command in outer quotes when executable path contains spaces/quotes.

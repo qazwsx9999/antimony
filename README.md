@@ -91,9 +91,9 @@ fn main() {
 
 ```
 sbc init [project-name]
-sbc [build] [<file.sb>] [-o <out>] [--target windows-x64|linux-x64|macos-arm64|macos-x64] [--release] [--llvm | -O3] [--emit-llvm] [--run]
-sbc run [<file.sb>] [--release] [--llvm | -O3]
-sbc test [<file.sb> | <dir>] [--filter <pat> | -f <pat>] [--release] [--llvm | -O3]
+sbc [build] [<file.sb>] [-o <out>] [--target windows-x64|linux-x64|macos-arm64|macos-x64] [--cpu <native|generic|arch>] [--release] [--llvm | -O3] [--emit-llvm] [--run]
+sbc run [<file.sb>] [--cpu <native|generic|arch>] [--release] [--llvm | -O3]
+sbc test [<file.sb> | <dir>] [--filter <pat> | -f <pat>] [--cpu <native|generic|arch>] [--release] [--llvm | -O3]
 sbc check [--lib] [--target windows-x64|linux-x64|macos-arm64|macos-x64] [<file.sb>]
 sbc fmt [-w | --write] [--check] [--stdin | <file.sb>...]
 sbc doc [<file.sb> | <dir>] [-o <out-dir>] [--format html|md] [--title <title>] [--private]
@@ -113,7 +113,8 @@ sbc --version | --help
 | `sbc doc [<file\|dir>]` | Generate offline HTML (with instant symbol search) or Markdown API docs directly from `pub` declarations and leading `//` comments (e.g. `sbc doc std -o docs/api`). |
 | `sbc lsp` | Built-in Language Server (LSP 3.17 / JSON-RPC 2.0 over stdio): live diagnostics, Go to Definition across `std/`, Hover, Outline, Completion, and Formatting. |
 | `--release` | Release build: arithmetic wraps; bounds checks, division by zero, and `MIN / -1` still trap. |
-| `--llvm`, `-O3` | Compile through LLVM (`clang -O3 -march=native`); implies `--release`. |
+| `--llvm`, `-O3` | Compile through LLVM (`clang -O3`); implies `--release`. Lowers hot math/memory calls directly to LLVM intrinsics, uses `switch` dispatch, `sret`/`noalias` large-aggregate ABI, and whole-program `internal` LTO. |
+| `--cpu <name>` | Select target CPU for `--llvm` builds: `native` (default, host ISA), `generic` (portable baseline), or an explicit arch (e.g. `x86-64-v3`, `apple-m1`). |
 | `--emit-llvm` | Write textual LLVM IR (`.ll`) to the output path instead of an executable. |
 | `-o <path>` | Output path (default: input name with `.exe`). |
 | `--version`, `-V` | Print compiler version information. |

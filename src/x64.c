@@ -10,6 +10,15 @@ int x_label(void) {
 }
 
 void x_bind(int label) {
+    // Peephole: eliminate an unconditional near jump directly to the immediately following label.
+    if (A.fixups.len > 0) {
+        LabelFixup last = A.fixups.items[A.fixups.len - 1];
+        if (last.label == label && last.pos + 4 == A.code.len &&
+            last.pos >= 1 && A.code.data[last.pos - 1] == 0xE9) {
+            A.fixups.len--;
+            A.code.len -= 5;
+        }
+    }
     A.label_pos.items[label] = (int)A.code.len;
 }
 
@@ -189,6 +198,28 @@ void x_store_sized(int base, int32_t disp, int src, int size) {
     }
 }
 
+void x_store_imm_sized(int base, int32_t disp, int32_t imm, int size) {
+    if (size == 8) {
+        emit_rex(1, 0, 0, base);
+        emit8(0xC7);
+        mem_disp(0, base, disp);
+        emit32((uint32_t)imm);
+    } else if (size == 4) {
+        emit_rex(0, 0, 0, base);
+        emit8(0xC7);
+        mem_disp(0, base, disp);
+        emit32((uint32_t)imm);
+    } else if (size == 2) {
+        emit8(0x66);
+        emit_rex(0, 0, 0, base);
+        emit8(0xC7);
+        mem_disp(0, base, disp);
+        buf_u16(&A.code, (uint16_t)imm);
+    } else {
+        x_store8_imm(base, disp, (uint8_t)imm);
+    }
+}
+
 void x_store_sib_disp_sized(int base, int index, int scale, int32_t disp, int src, int size) {
     if (size == 8) {
         emit_rex(1, src, index, base);
@@ -206,6 +237,31 @@ void x_store_sib_disp_sized(int base, int index, int scale, int32_t disp, int sr
         emit8(0x88);
     }
     mem_sib_disp(src, base, index, scale, disp);
+}
+
+void x_store_sib_disp_imm_sized(int base, int index, int scale, int32_t disp, int32_t imm, int size) {
+    if (size == 8) {
+        emit_rex(1, 0, index, base);
+        emit8(0xC7);
+        mem_sib_disp(0, base, index, scale, disp);
+        emit32((uint32_t)imm);
+    } else if (size == 4) {
+        emit_rex(0, 0, index, base);
+        emit8(0xC7);
+        mem_sib_disp(0, base, index, scale, disp);
+        emit32((uint32_t)imm);
+    } else if (size == 2) {
+        emit8(0x66);
+        emit_rex(0, 0, index, base);
+        emit8(0xC7);
+        mem_sib_disp(0, base, index, scale, disp);
+        buf_u16(&A.code, (uint16_t)imm);
+    } else {
+        emit_rex(0, 0, index, base);
+        emit8(0xC6);
+        mem_sib_disp(0, base, index, scale, disp);
+        emit8((uint8_t)imm);
+    }
 }
 
 void x_store8(int base, int32_t disp, int src) {
@@ -297,6 +353,58 @@ void x_alu_rm_sib_disp(int alu, int w, int dst, int base, int index, int scale, 
     mem_sib_disp(dst, base, index, scale, disp);
 }
 
+void x_alu_mr(int alu, int w, int base, int32_t disp, int src) {
+    emit_rex(w, src, 0, base);
+    emit8((uint8_t)((alu << 3) | 1));
+    mem_disp(src, base, disp);
+}
+
+void x_alu_mr_sib_disp(int alu, int w, int base, int index, int scale, int32_t disp, int src) {
+    emit_rex(w, src, index, base);
+    emit8((uint8_t)((alu << 3) | 1));
+    mem_sib_disp(src, base, index, scale, disp);
+}
+
+void x_alu_mi(int alu, int w, int base, int32_t disp, int32_t imm) {
+    emit_rex(w, 0, 0, base);
+    if (imm >= -128 && imm <= 127) {
+        emit8(0x83);
+        mem_disp(alu, base, disp);
+        emit8((uint8_t)(int8_t)imm);
+    } else {
+        emit8(0x81);
+        mem_disp(alu, base, disp);
+        emit32((uint32_t)imm);
+    }
+}
+
+void x_alu_mi_sib_disp(int alu, int w, int base, int index, int scale, int32_t disp, int32_t imm) {
+    emit_rex(w, 0, index, base);
+    if (imm >= -128 && imm <= 127) {
+        emit8(0x83);
+        mem_sib_disp(alu, base, index, scale, disp);
+        emit8((uint8_t)(int8_t)imm);
+    } else {
+        emit8(0x81);
+        mem_sib_disp(alu, base, index, scale, disp);
+        emit32((uint32_t)imm);
+    }
+}
+
+void x_cmp_m8_imm(int base, int32_t disp, uint8_t imm) {
+    emit_rex(0, 0, 0, base);
+    emit8(0x80);
+    mem_disp(7, base, disp);
+    emit8(imm);
+}
+
+void x_cmp_sib_imm8(int base, int index, int scale, int32_t disp, uint8_t imm) {
+    emit_rex(0, 0, index, base);
+    emit8(0x80);
+    mem_sib_disp(7, base, index, scale, disp);
+    emit8(imm);
+}
+
 void x_alu_mr_rip(int alu, int sec, uint32_t off, int src) {
     emit_rex(1, src, 0, 0);
     emit8((uint8_t)((alu << 3) | 1));
@@ -307,6 +415,12 @@ void x_test_rr(int w, int a, int b) {
     emit_rex(w, b, 0, a);
     emit8(0x85);
     modrm(3, b, a);
+}
+
+void x_test_rip8(int sec, uint32_t off, uint8_t imm) {
+    emit8(0xF6);
+    rip_rel(0, sec, off, 1);
+    emit8(imm);
 }
 
 void x_imul_rr(int w, int dst, int src) {
@@ -408,14 +522,64 @@ static void emit_rel32_to(int label) {
 }
 
 void x_jmp(int label) {
+    int target = A.label_pos.items[label];
+    if (target >= 0) {
+        int rel = target - (int)(A.code.len + 2);
+        if (rel >= -128 && rel <= 127) {
+            emit8(0xEB);
+            emit8((uint8_t)(int8_t)rel);
+            return;
+        }
+    }
     emit8(0xE9);
     emit_rel32_to(label);
 }
 
+void x_jmp_reg(int reg) {
+    emit_rex(0, 0, 0, reg);
+    emit8(0xFF);
+    modrm(3, 4, reg);
+}
+
+int x_label_pos(int label) {
+    return A.label_pos.items[label];
+}
+
 void x_jcc(int cc, int label) {
+    int target = A.label_pos.items[label];
+    if (target >= 0) {
+        int rel = target - (int)(A.code.len + 2);
+        if (rel >= -128 && rel <= 127) {
+            emit8((uint8_t)(0x70 + cc));
+            emit8((uint8_t)(int8_t)rel);
+            return;
+        }
+    }
     emit8(0x0F);
     emit8((uint8_t)(0x80 + cc));
     emit_rel32_to(label);
+}
+
+void x_align_loop(int align) {
+    if (align <= 1) return;
+    size_t rem = A.code.len & (size_t)(align - 1);
+    if (rem == 0) return;
+    size_t pad = (size_t)align - rem;
+    static const uint8_t n1[] = {0x90};
+    static const uint8_t n2[] = {0x66, 0x90};
+    static const uint8_t n3[] = {0x0F, 0x1F, 0x00};
+    static const uint8_t n4[] = {0x0F, 0x1F, 0x40, 0x00};
+    static const uint8_t n5[] = {0x0F, 0x1F, 0x44, 0x00, 0x00};
+    static const uint8_t n6[] = {0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00};
+    static const uint8_t n7[] = {0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00};
+    static const uint8_t n8[] = {0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00};
+    static const uint8_t n9[] = {0x66, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00};
+    static const uint8_t *const nops[10] = {NULL, n1, n2, n3, n4, n5, n6, n7, n8, n9};
+    while (pad > 0) {
+        size_t chunk = pad > 9 ? 9 : pad;
+        buf_bytes(&A.code, nops[chunk], chunk);
+        pad -= chunk;
+    }
 }
 
 void x_call(int label) {
@@ -483,9 +647,38 @@ void x_rep_movsb(void) {
     emit8(0xA4);
 }
 
+void x_rep_movsq(void) {
+    emit8(0xF3);
+    emit8(0x48);
+    emit8(0xA5);
+}
+
 void x_rep_stosb(void) {
     emit8(0xF3);
     emit8(0xAA);
+}
+
+void x_rep_stosq(void) {
+    emit8(0xF3);
+    emit8(0x48);
+    emit8(0xAB);
+}
+
+void x_cpuid(void) {
+    emit8(0x0F);
+    emit8(0xA2);
+}
+
+void x_xgetbv(void) {
+    emit8(0x0F);
+    emit8(0x01);
+    emit8(0xD0);
+}
+
+void x_store8_rip(int sec, uint32_t off, int src) {
+    emit_rex_byte(src, 0);
+    emit8(0x88);
+    rip_rel(src, sec, off, 0);
 }
 
 // movq xmm, gpr: 66 REX.W 0F 6E /r
@@ -515,13 +708,13 @@ void x_xorpd(int xmm_dst, int xmm_src) {
     modrm(3, xmm_dst, xmm_src);
 }
 
-// movsd xmm_dst, xmm_src: F2 0F 10 /r
+// movapd xmm_dst, xmm_src: 66 0F 28 /r (breaks partial-register false dependencies & enables 0-cycle move elimination)
 void x_movsd_rr(int xmm_dst, int xmm_src) {
     if (xmm_dst == xmm_src) return;
-    emit8(0xF2);
+    emit8(0x66);
     emit_rex(0, xmm_dst, 0, xmm_src);
     emit8(0x0F);
-    emit8(0x10);
+    emit8(0x28);
     modrm(3, xmm_dst, xmm_src);
 }
 
@@ -623,7 +816,9 @@ void x_cvtsd2ss(int xmm_dst, int xmm_src) {
 }
 
 // cvtsi2sd xmm_dst, gpr_src (64-bit signed int -> double): F2 REX.W 0F 2A /r
+// Preceded by xorpd xmm_dst, xmm_dst to break Intel partial-register false dependency.
 void x_cvtsi2sd(int xmm_dst, int gpr_src) {
+    x_xorpd(xmm_dst, xmm_dst);
     emit8(0xF2);
     emit_rex(1, xmm_dst, 0, gpr_src);
     emit8(0x0F);
@@ -656,6 +851,214 @@ void x_ucomisd(int xmm_a, int xmm_b) {
     emit8(0x0F);
     emit8(0x2E);
     modrm(3, xmm_a, xmm_b);
+}
+
+// ---------------------------------------------------------------------------
+// SSE2 128-bit integer vector helpers (baseline x86-64)
+// ---------------------------------------------------------------------------
+
+void x_movdqu_load(int xmm_dst, int base, int32_t disp) {
+    emit8(0xF3);
+    emit_rex(0, xmm_dst, 0, base);
+    emit8(0x0F);
+    emit8(0x6F);
+    mem_disp(xmm_dst, base, disp);
+}
+
+void x_movdqu_store(int base, int32_t disp, int xmm_src) {
+    emit8(0xF3);
+    emit_rex(0, xmm_src, 0, base);
+    emit8(0x0F);
+    emit8(0x7F);
+    mem_disp(xmm_src, base, disp);
+}
+
+void x_movdqu_rip(int xmm_dst, int sec, uint32_t off) {
+    emit8(0xF3);
+    emit_rex(0, xmm_dst, 0, 0);
+    emit8(0x0F);
+    emit8(0x6F);
+    rip_rel(xmm_dst, sec, off, 0);
+}
+
+static void emit_sse_66_0f_rr(uint8_t op, int dst, int src) {
+    emit8(0x66);
+    emit_rex(0, dst, 0, src);
+    emit8(0x0F);
+    emit8(op);
+    modrm(3, dst, src);
+}
+
+void x_movdqa_rr(int xmm_dst, int xmm_src) {
+    if (xmm_dst == xmm_src) return;
+    emit_sse_66_0f_rr(0x6F, xmm_dst, xmm_src);
+}
+
+void x_pxor(int xmm_dst, int xmm_src)       { emit_sse_66_0f_rr(0xEF, xmm_dst, xmm_src); }
+void x_pand(int xmm_dst, int xmm_src)       { emit_sse_66_0f_rr(0xDB, xmm_dst, xmm_src); }
+void x_pandn(int xmm_dst, int xmm_src)      { emit_sse_66_0f_rr(0xDF, xmm_dst, xmm_src); }
+void x_por(int xmm_dst, int xmm_src)        { emit_sse_66_0f_rr(0xEB, xmm_dst, xmm_src); }
+void x_paddq(int xmm_dst, int xmm_src)      { emit_sse_66_0f_rr(0xD4, xmm_dst, xmm_src); }
+void x_psubq(int xmm_dst, int xmm_src)      { emit_sse_66_0f_rr(0xFB, xmm_dst, xmm_src); }
+void x_pminsw(int xmm_dst, int xmm_src)     { emit_sse_66_0f_rr(0xEA, xmm_dst, xmm_src); }
+void x_pmaxsw(int xmm_dst, int xmm_src)     { emit_sse_66_0f_rr(0xEE, xmm_dst, xmm_src); }
+void x_pcmpgtd(int xmm_dst, int xmm_src)    { emit_sse_66_0f_rr(0x66, xmm_dst, xmm_src); }
+void x_pcmpeqd(int xmm_dst, int xmm_src)    { emit_sse_66_0f_rr(0x76, xmm_dst, xmm_src); }
+void x_punpcklqdq(int xmm_dst, int xmm_src) { emit_sse_66_0f_rr(0x6C, xmm_dst, xmm_src); }
+
+void x_psllq_imm(int xmm_dst, uint8_t imm) {
+    emit8(0x66);
+    emit_rex(0, 0, 0, xmm_dst);
+    emit8(0x0F);
+    emit8(0x73);
+    modrm(3, 6, xmm_dst);
+    emit8(imm);
+}
+
+void x_psrlq_imm(int xmm_dst, uint8_t imm) {
+    emit8(0x66);
+    emit_rex(0, 0, 0, xmm_dst);
+    emit8(0x0F);
+    emit8(0x73);
+    modrm(3, 2, xmm_dst);
+    emit8(imm);
+}
+
+void x_pshufd(int xmm_dst, int xmm_src, uint8_t imm) {
+    emit_sse_66_0f_rr(0x70, xmm_dst, xmm_src);
+    emit8(imm);
+}
+
+// SSE2 128-bit packed double helpers
+void x_addpd(int xmm_dst, int xmm_src) { emit_sse_66_0f_rr(0x58, xmm_dst, xmm_src); }
+void x_mulpd(int xmm_dst, int xmm_src) { emit_sse_66_0f_rr(0x59, xmm_dst, xmm_src); }
+void x_subpd(int xmm_dst, int xmm_src) { emit_sse_66_0f_rr(0x5C, xmm_dst, xmm_src); }
+void x_divpd(int xmm_dst, int xmm_src) { emit_sse_66_0f_rr(0x5E, xmm_dst, xmm_src); }
+void x_cmppd(int xmm_dst, int xmm_src, uint8_t pred) {
+    emit_sse_66_0f_rr(0xC2, xmm_dst, xmm_src);
+    emit8(pred);
+}
+void x_movmskpd(int gpr_dst, int xmm_src) {
+    emit_sse_66_0f_rr(0x50, gpr_dst, xmm_src);
+}
+
+// ---------------------------------------------------------------------------
+// AVX2 256-bit vector helpers (VEX 3-byte encoding, CPUID-guarded at runtime)
+// ---------------------------------------------------------------------------
+
+static void emit_vex3(int mm, int w, int r, int x, int b, int vvvv, int l, int pp) {
+    emit8(0xC4);
+    uint8_t b1 = (uint8_t)(((((r >> 3) & 1) ^ 1) << 7) |
+                           ((((x >> 3) & 1) ^ 1) << 6) |
+                           ((((b >> 3) & 1) ^ 1) << 5) |
+                           (mm & 0x1F));
+    uint8_t b2 = (uint8_t)(((w & 1) << 7) |
+                           (((~vvvv) & 0x0F) << 3) |
+                           ((l & 1) << 2) |
+                           (pp & 3));
+    emit8(b1);
+    emit8(b2);
+}
+
+void x_vzeroupper(void) {
+    emit8(0xC5);
+    emit8(0xF8);
+    emit8(0x77);
+}
+
+static void emit_vex_y_rr(int mm, uint8_t op, int dst, int s1, int s2) {
+    emit_vex3(mm, 0, dst, 0, s2, s1, 1, 1);
+    emit8(op);
+    modrm(3, dst, s2);
+}
+
+void x_vmovapd_y(int dst, int src) {
+    if (dst == src) return;
+    emit_vex3(1, 0, dst, 0, src, 0, 1, 1);
+    emit8(0x28);
+    modrm(3, dst, src);
+}
+
+void x_vpxor_y(int dst, int s1, int s2)    { emit_vex_y_rr(1, 0xEF, dst, s1, s2); }
+void x_vpand_y(int dst, int s1, int s2)    { emit_vex_y_rr(1, 0xDB, dst, s1, s2); }
+void x_vpandn_y(int dst, int s1, int s2)   { emit_vex_y_rr(1, 0xDF, dst, s1, s2); }
+void x_vpor_y(int dst, int s1, int s2)     { emit_vex_y_rr(1, 0xEB, dst, s1, s2); }
+void x_vpaddq_y(int dst, int s1, int s2)   { emit_vex_y_rr(1, 0xD4, dst, s1, s2); }
+void x_vpsubq_y(int dst, int s1, int s2)   { emit_vex_y_rr(1, 0xFB, dst, s1, s2); }
+void x_vpcmpeqd_y(int dst, int s1, int s2) { emit_vex_y_rr(1, 0x76, dst, s1, s2); }
+void x_vaddpd_y(int dst, int s1, int s2)   { emit_vex_y_rr(1, 0x58, dst, s1, s2); }
+void x_vmulpd_y(int dst, int s1, int s2)   { emit_vex_y_rr(1, 0x59, dst, s1, s2); }
+void x_vsubpd_y(int dst, int s1, int s2)   { emit_vex_y_rr(1, 0x5C, dst, s1, s2); }
+void x_vdivpd_y(int dst, int s1, int s2)   { emit_vex_y_rr(1, 0x5E, dst, s1, s2); }
+void x_vcmppd_y(int dst, int s1, int s2, uint8_t pred) {
+    emit_vex_y_rr(1, 0xC2, dst, s1, s2);
+    emit8(pred);
+}
+void x_vmovmskpd_y(int gpr_dst, int ymm_src) {
+    emit_vex3(1, 0, gpr_dst, 0, ymm_src, 0, 1, 1);
+    emit8(0x50);
+    modrm(3, gpr_dst, ymm_src);
+}
+void x_vpminuw_y(int dst, int s1, int s2)  { emit_vex_y_rr(2, 0x3A, dst, s1, s2); }
+void x_vpmaxuw_y(int dst, int s1, int s2)  { emit_vex_y_rr(2, 0x3E, dst, s1, s2); }
+void x_vpcmpgtq_y(int dst, int s1, int s2) { emit_vex_y_rr(2, 0x37, dst, s1, s2); }
+
+void x_vpaddq_ym(int dst, int s1, int base, int32_t disp) {
+    emit_vex3(1, 0, dst, 0, base, s1, 1, 1);
+    emit8(0xD4);
+    mem_disp(dst, base, disp);
+}
+
+void x_vmovdqu_load_y(int dst, int base, int32_t disp) {
+    emit_vex3(1, 0, dst, 0, base, 0, 1, 2);
+    emit8(0x6F);
+    mem_disp(dst, base, disp);
+}
+
+void x_vmovdqu_rip_y(int dst, int sec, uint32_t off) {
+    emit_vex3(1, 0, dst, 0, 0, 0, 1, 2);
+    emit8(0x6F);
+    rip_rel(dst, sec, off, 0);
+}
+
+void x_vpbroadcastq_y(int dst, int xmm_src) {
+    emit_vex3(2, 0, dst, 0, xmm_src, 0, 1, 1);
+    emit8(0x59);
+    modrm(3, dst, xmm_src);
+}
+
+void x_vpbroadcastq_rip_y(int dst, int sec, uint32_t off) {
+    emit_vex3(2, 0, dst, 0, 0, 0, 1, 1);
+    emit8(0x59);
+    rip_rel(dst, sec, off, 0);
+}
+
+void x_vpsllq_imm_y(int dst, int src, uint8_t imm) {
+    emit_vex3(1, 0, 0, 0, src, dst, 1, 1);
+    emit8(0x73);
+    modrm(3, 6, src);
+    emit8(imm);
+}
+
+void x_vpsrlq_imm_y(int dst, int src, uint8_t imm) {
+    emit_vex3(1, 0, 0, 0, src, dst, 1, 1);
+    emit8(0x73);
+    modrm(3, 2, src);
+    emit8(imm);
+}
+
+void x_vpblendvb_y(int dst, int s1, int s2, int mask) {
+    emit_vex3(3, 0, dst, 0, s2, s1, 1, 1);
+    emit8(0x4C);
+    modrm(3, dst, s2);
+    emit8((uint8_t)((mask & 0x0F) << 4));
+}
+
+void x_vextracti128(int xmm_dst, int ymm_src, uint8_t imm) {
+    emit_vex3(3, 0, ymm_src, 0, xmm_dst, 0, 1, 1);
+    emit8(0x39);
+    modrm(3, ymm_src, xmm_dst);
+    emit8(imm);
 }
 
 void x_resolve_labels(void) {

@@ -4298,6 +4298,170 @@ if (Should-RunTest "phase39_self_hosted_sbfmt") {
     Write-Host "PASS [self-host]     phase39_self_hosted_sbfmt"
 }
 
+# 48. Phase 40: LLVM Backend Optimization Pass (Direct Intrinsics, Switch Dispatch, Large-Agg sret/noalias, noundef/range, --cpu)
+if (Should-RunTest "phase40_llvm_optimizations" $true) {
+    $p40Src = Join-Path $tmp "phase40_opt.sb"
+    $p40Ll  = Join-Path $tmp "phase40_opt.ll"
+    $p40Exe = Join-Path $tmp "phase40_opt_generic.exe"
+    $p40Code = @'
+import "std/math.sb"
+import "std/mem.sb"
+
+struct BigVec4 {
+    x: i64
+    y: i64
+    z: i64
+    w: i64
+}
+
+enum BigResult {
+    Ok(BigVec4)
+    Err(i64)
+}
+
+enum Op {
+    Add
+    Sub
+    Mul
+    Xor
+}
+
+fn apply_op(v: BigVec4, op: Op): BigVec4 {
+    match op {
+        .Add { return BigVec4 { x: v.x + 1, y: v.y + 2, z: v.z + 3, w: v.w + 4 } }
+        .Sub { return BigVec4 { x: v.x - 1, y: v.y - 2, z: v.z - 3, w: v.w - 4 } }
+        .Mul { return BigVec4 { x: v.x * 2, y: v.y * 2, z: v.z * 2, w: v.w * 2 } }
+        .Xor { return BigVec4 { x: v.x ^ 7, y: v.y ^ 7, z: v.z ^ 7, w: v.w ^ 7 } }
+    }
+}
+
+fn try_big(v: BigVec4, fail: bool): BigResult {
+    if fail {
+        return .Err(99)
+    }
+    return .Ok(apply_op(v, Op.Add))
+}
+
+fn chain_big(v: BigVec4, fail: bool): BigResult {
+    var inner = try_big(v, fail)?
+    return .Ok(apply_op(inner, Op.Mul))
+}
+
+fn main() {
+    // 1. Direct + indirect function-pointer calls with large >16B sret/noalias aggregates
+    var v0 = BigVec4 { x: 10, y: 20, z: 30, w: 40 }
+    var fp: fn(BigVec4, Op): BigVec4 = apply_op
+    var v1 = fp(v0, Op.Add)
+    var v2 = apply_op(v1, Op.Sub)
+    if v2.x != 10 || v2.y != 20 || v2.z != 30 || v2.w != 40 {
+        print("FAIL big direct/indirect")
+        exit(1)
+    }
+
+    // 2. Large tagged-union return + `?` error propagation with sret
+    var r_ok = chain_big(v0, false)
+    match r_ok {
+        .Ok(b) {
+            if b.x != 22 || b.y != 44 || b.z != 66 || b.w != 88 {
+                print("FAIL chain_big ok")
+                exit(2)
+            }
+        }
+        .Err(_) {
+            print("FAIL chain_big unexpected err")
+            exit(3)
+        }
+    }
+    var r_err = chain_big(v0, true)
+    match r_err {
+        .Ok(_) {
+            print("FAIL chain_big expected err")
+            exit(4)
+        }
+        .Err(code) {
+            if code != 99 {
+                print("FAIL chain_big err code")
+                exit(5)
+            }
+        }
+    }
+
+    // 3. Direct LLVM math & memory intrinsics (sqrt, fabs, floor, ceil, copysign, copy_mem, eq_mem)
+    var xs: [4]f64 = [4.0, 9.0, 16.0, 25.0]
+    var sum = 0.0
+    loop x in xs {
+        sum += sqrt(fabs(-x)) + floor(x + 0.7) + ceil(x - 0.3)
+    }
+    if i64(sum) != 122 {
+        print("FAIL math intrinsics: {}", i64(sum))
+        exit(6)
+    }
+    var neg_one = copysign(1.0, -5.0)
+    if neg_one > -0.99 || neg_one < -1.01 {
+        print("FAIL copysign")
+        exit(7)
+    }
+
+    var buf1: [8]u8 = [1, 2, 3, 4, 5, 6, 7, 8]
+    var buf2: [8]u8 = [0, 0, 0, 0, 0, 0, 0, 0]
+    copy_mem(&buf2[0], &buf1[0], 8)
+    if !eq_mem(&buf1[0], &buf2[0], 8) {
+        print("FAIL mem intrinsics")
+        exit(8)
+    }
+    print("phase40_ok")
+}
+'@
+    [System.IO.File]::WriteAllText($p40Src, $p40Code)
+
+    # 1. Emit release LLVM IR and verify Phase 40 IR optimizations are present
+    $irOut = (& $sbc build $p40Src --release --emit-llvm -o $p40Ll 2>&1) -join "`n"
+    if ($LASTEXITCODE -ne 0 -or !(Test-Path $p40Ll)) {
+        throw "FAIL [phase40_llvm_optimizations]: --emit-llvm failed:`n$irOut"
+    }
+    $ll = Get-Content -Path $p40Ll -Raw
+    if ($ll -notmatch 'call double @llvm\.sqrt\.f64' -or
+        $ll -notmatch 'call double @llvm\.fabs\.f64' -or
+        $ll -notmatch 'call double @llvm\.floor\.f64' -or
+        $ll -notmatch 'call double @llvm\.ceil\.f64' -or
+        $ll -notmatch 'call double @llvm\.copysign\.f64') {
+        throw "FAIL [phase40_llvm_optimizations]: emitted IR missing direct LLVM math intrinsics"
+    }
+    if ($ll -notmatch 'sret\(%sb\.st\.BigVec4\)' -or
+        $ll -notmatch 'sret\(%sb\.en\.BigResult\)' -or
+        $ll -notmatch 'ptr noalias noundef align 8') {
+        throw "FAIL [phase40_llvm_optimizations]: emitted IR missing large-aggregate sret/noalias ABI"
+    }
+    if ($ll -notmatch 'switch i32 ' -or
+        $ll -notmatch 'add nuw nsw i64' -or
+        $ll -notmatch '!range !0' -or
+        $ll -notmatch 'define internal nonnull noundef ptr @sb_chk_null') {
+        throw "FAIL [phase40_llvm_optimizations]: emitted IR missing switch / nuw nsw / !range / nonnull noundef"
+    }
+    if ($ll -match '@sb_ext_sqrt\b|@sb_ext_memcpy\b|@sb_ext_memcmp\b') {
+        throw "FAIL [phase40_llvm_optimizations]: intrinsified externs should not emit indirect @sb_ext_* globals"
+    }
+
+    # 2. Verify `--llvm --cpu generic` portable release build executes cleanly
+    $bGen = (& $sbc build $p40Src --llvm --cpu generic -o $p40Exe 2>&1) -join "`n"
+    if ($LASTEXITCODE -ne 0 -or !(Test-Path $p40Exe)) {
+        throw "FAIL [phase40_llvm_optimizations]: --llvm --cpu generic build failed:`n$bGen"
+    }
+    $rGen = (& $p40Exe 2>&1) -join "`n"
+    if ($LASTEXITCODE -ne 0 -or $rGen.Trim() -ne "phase40_ok") {
+        throw "FAIL [phase40_llvm_optimizations]: --cpu generic run failed (exit=$LASTEXITCODE):`n$rGen"
+    }
+
+    # 3. Verify `--llvm --cpu native` run executes cleanly
+    $rNat = (& $sbc run $p40Src --llvm --cpu native 2>&1) -join "`n"
+    if ($LASTEXITCODE -ne 0 -or $rNat -notmatch "phase40_ok") {
+        throw "FAIL [phase40_llvm_optimizations]: --llvm --cpu native run failed:`n$rNat"
+    }
+
+    $script:PassedCount++
+    Write-Host "PASS [llvm-opt]      phase40_llvm_optimizations"
+}
+
 if ($script:SkippedCount -gt 0) {
     Write-Host "`nAll $($script:PassedCount) selected tests passed ($($script:SkippedCount) skipped)."
 } else {
